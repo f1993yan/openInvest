@@ -6,7 +6,7 @@ import json
 
 import pytest
 
-from db.account_ledger import AccountLedger, _settlement_date
+from db.account_ledger import AccountLedger, TradeConflict, _settlement_date
 
 
 def _config():
@@ -354,13 +354,16 @@ def test_sync_to_config_preserves_existing_actionable_snapshot_rows(tmp_path, mo
     import db.account_ledger as account_ledger
 
     monkeypatch.setattr(account_ledger, "__file__", str(project_root / "db" / "account_ledger.py"))
-    db = AccountLedger(str(project_root / "db" / "accounts.db"))
+    monkeypatch.setattr(account_ledger, "DB_PATH", str(project_root / "db" / "accounts.db"))
+    monkeypatch.setattr(account_ledger, "trigger_background_backfill", lambda symbols: None)
+    db = AccountLedger()
     db.initialize_from_monitor_config(_config())
     db.apply_user_trade(symbol="600900", direction="SELL", units=100, price=21, trade_date="2026-07-02")
 
     synced = json.loads(snapshot_path.read_text(encoding="utf-8"))
     by_symbol = {row["symbol"]: row for row in synced["rows"]}
     assert set(by_symbol) == {"600900", "000063"}
+    assert by_symbol["600900"]["units"] == 900
     assert by_symbol["000063"]["state"] == "action_required"
     assert by_symbol["000063"]["operation"]["verdict"] == "BUY"
     assert synced["counts"]["action_required"] == 2
@@ -413,6 +416,172 @@ def test_cross_connection_idempotency_is_transactional(tmp_path):
     assert trades[0].id == trades[1].id
     assert len(primary.list_trades("real")) == 1
     assert primary.account_summary("real")["cash_cny"] == pytest.approx(7000)
+
+
+def test_decision_cannot_be_rebooked_with_new_terms_or_legacy_key(tmp_path):
+    with AccountLedger(str(tmp_path / "ledger.db")) as db:
+        db.initialize_from_monitor_config(_config())
+        order = dict(symbol="000063", direction="BUY", units=100, price=30,
+                     decision_id="decision-1234", trade_date="2026-07-02")
+        first = db.apply_user_trade(**order, idempotency_key="legacy:decision-1234:BUY:100")
+        assert db.apply_user_trade(**order).id == first.id
+        for change in ({"units": 200}, {"price": 31}, {"direction": "SELL"},
+                       {"symbol": "600900"}, {"trade_date": "2026-07-03"}):
+            with pytest.raises(TradeConflict):
+                db.apply_user_trade(**{**order, **change}, idempotency_key="fresh-client-key")
+        assert len(db.list_trades("real")) == 1
+        assert db.account_summary("real")["cash_cny"] == 7000
+        assert next(h for h in db.list_holdings("real") if h["symbol"] == "000063")["units"] == 100
+        manual = {k: v for k, v in order.items() if k != "decision_id"}
+        assert db.apply_user_trade(**manual).id != db.apply_user_trade(**manual).id
+
+
+def test_concurrent_conflicting_decision_confirmations_book_exactly_one_fill(tmp_path):
+    from threading import Barrier
+
+    path = str(tmp_path / "ledger.db")
+    with AccountLedger(path) as a, AccountLedger(path) as b:
+        a.initialize_from_monitor_config(_config())
+        ready = Barrier(2)
+
+        def confirm(db, units):
+            ready.wait(timeout=5)
+            try:
+                return db.apply_user_trade(symbol="000063", direction="BUY", units=units,
+                                           price=30, decision_id="shared-decision",
+                                           idempotency_key=f"legacy-click:{units}")
+            except TradeConflict:
+                return None
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(confirm, (a, b), (100, 200)))
+        fills = [trade for trade in results if trade is not None]
+        assert len(fills) == len(a.list_trades("real")) == 1
+        assert a.account_summary("real")["cash_cny"] == 10000 - fills[0].units * 30
+        assert next(h for h in a.list_holdings("real") if h["symbol"] == "000063")["units"] == fills[0].units
+
+
+@pytest.mark.parametrize("blocked_file", ["market_monitor_config.json", "latest_window.json"])
+def test_failed_publish_preserves_previous_file_and_committed_trade(tmp_path, monkeypatch, blocked_file):
+    import db.account_ledger as ledger_module
+    import utils.safe_persistence as persistence
+
+    config = tmp_path / "jobs" / "market_monitor_config.json"
+    snapshot = tmp_path / "data" / "market_monitor" / "latest_window.json"
+    path = tmp_path / "db" / "accounts.db"
+    persistence.atomic_write_json(config, _config())
+    persistence.atomic_write_json(snapshot, {"rows": [{"symbol": "000063", "state": "action_required"}]})
+    monkeypatch.setattr(ledger_module, "__file__", str(path.with_name("account_ledger.py")))
+    monkeypatch.setattr(ledger_module, "DB_PATH", str(path))
+    monkeypatch.setattr(ledger_module, "trigger_background_backfill", lambda symbols: None)
+
+    with AccountLedger() as db:
+        db.initialize_from_monitor_config(_config())
+        before = {p: p.read_bytes() for p in (config, snapshot)}
+        replace = persistence.os.replace
+
+        def fail(src, dst):
+            if dst.name == blocked_file:
+                raise PermissionError("injected replace failure")
+            return replace(src, dst)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(persistence.os, "replace", fail)
+            order = dict(symbol="000063", direction="BUY", units=100, price=30, decision_id="projection-retry")
+            first = db.apply_user_trade(**order)
+            assert db.apply_user_trade(**order).id == first.id
+        assert snapshot.read_bytes() == before[snapshot]
+        if blocked_file == config.name:
+            assert config.read_bytes() == before[config]
+        assert not list(tmp_path.rglob("*.tmp"))
+        assert len(db.list_trades("real")) == 1
+        assert db.account_summary("real")["cash_cny"] == 7000
+        assert db.apply_user_trade(**order).id == first.id
+        assert json.loads(config.read_text(encoding="utf-8"))["cash"] == 7000
+        restored = json.loads(snapshot.read_text(encoding="utf-8"))
+        assert restored["cash_cny"] == 7000 and restored["rows"][0]["units"] == 100
+
+
+def test_legacy_duplicate_decisions_are_preserved_but_cannot_grow(tmp_path):
+    import sqlite3
+
+    path = str(tmp_path / "ledger.db")
+    order = dict(symbol="000063", direction="BUY", units=100, price=30, decision_id="legacy-duplicate")
+    with AccountLedger(path) as db:
+        db.initialize_from_monitor_config(_config())
+        trade = db.apply_user_trade(**order)
+        db.conn.execute("DROP TRIGGER prevent_duplicate_real_decision")
+        cols = ", ".join(row[1] for row in db.conn.execute("PRAGMA table_info(trades)")
+                         if row[1] not in {"id", "idempotency_key"})
+        copy_trade = f"INSERT INTO trades ({cols}) SELECT {cols} FROM trades WHERE id = ?"
+        db.conn.execute(copy_trade, (trade.id,))
+        db.conn.commit()
+    with AccountLedger(path) as upgraded:
+        with pytest.raises(TradeConflict):
+            upgraded.apply_user_trade(**order)
+        with pytest.raises(sqlite3.IntegrityError, match="real decision already recorded"), upgraded.conn:
+            upgraded.conn.execute(copy_trade, (trade.id,))
+        assert len(upgraded.list_trades("real")) == 2
+
+
+def test_concurrent_settlement_before_confirmation_releases_cash_once(tmp_path):
+    from threading import Barrier
+
+    path = str(tmp_path / "ledger.db")
+    with AccountLedger(path) as a, AccountLedger(path) as b:
+        a.initialize_from_monitor_config(_config())
+        a.correct_cash(account="real", cash=10000, t2_pending=300)
+        ready = Barrier(2)
+
+        def settle(db):
+            ready.wait(timeout=5)
+            return db.settle_due_cash(account="real", today="2099-01-01")
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            assert sorted(pool.map(settle, (a, b))) == [0, 300]
+        assert a.account_summary("real")["cash_cny"] == 10300
+
+
+def test_both_http_trade_handlers_share_decision_identity(tmp_path, monkeypatch):
+    import asyncio
+    from fastapi import HTTPException
+    from backend import server
+    from connectors import web_api
+
+    with AccountLedger(str(tmp_path / "ledger.db")) as db:
+        db.initialize_from_monitor_config(_config())
+        order = dict(symbol="000063", direction="BUY", units=100, price=30, decision_id="cross-client-id")
+        for handler in (server, web_api):
+            monkeypatch.setattr(handler, "_get_account_ledger", lambda: db)
+        def post(handler, **changes):
+            return asyncio.run(handler.record_real_account_trade(handler.AccountTradeRequest(**{**order, **changes})))
+        first = post(server)
+        assert post(web_api)["trade"]["id"] == first["trade"]["id"]
+        for handler in (server, web_api):
+            with pytest.raises(HTTPException) as error:
+                post(handler, units=200, idempotency_key="another-client-key")
+            assert error.value.status_code == 409
+        assert len(db.list_trades("real")) == 1
+
+
+def _merge_test_row(path, index):
+    from scripts.monitor_window_services import _update_snapshot_row
+    _update_snapshot_row(path, {"symbol": f"T{index}", "state": "monitoring"})
+
+
+def test_independent_processes_merge_snapshot_rows_without_lost_updates(tmp_path):
+    from concurrent.futures import ProcessPoolExecutor
+    from itertools import repeat
+    from jobs.market_monitor_snapshot import write_monitor_window_snapshot
+
+    snapshot = tmp_path / "latest_window.json"
+    write_monitor_window_snapshot({"rows": [], "marker": "原始快照"}, path=snapshot)
+    with ProcessPoolExecutor(max_workers=3) as pool:
+        list(pool.map(_merge_test_row, repeat(snapshot, 9), range(9)))
+    result = json.loads(snapshot.read_text(encoding="utf-8"))
+    assert result["marker"] == "原始快照"
+    assert {r["symbol"] for r in result["rows"]} == {f"T{i}" for i in range(9)}
+    assert result["counts"]["symbols"] == 9
 
 
 def test_completed_shadow_decision_replays_original_trade(tmp_path):

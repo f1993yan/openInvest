@@ -9,6 +9,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from jobs.market_monitor_common import LATEST_WINDOW_PATH, REPORT_DIR, _PROJECT_ROOT, log, _fmt_price, _safe_num
 from jobs.market_monitor_alerts import _has_llm_hold_conflict, _suppressed_reasons_by_symbol
 from jobs.trading_mode import DEFAULT_TRADING_MODE, trading_mode_payload
+from utils.safe_persistence import atomic_write_json, json_writer_lock
 
 SECTOR_CACHE_PATH = _PROJECT_ROOT / "data" / "sector_cache.json"
 
@@ -397,10 +398,8 @@ def build_monitor_window_snapshot(
 
 
 def write_monitor_window_snapshot(snapshot: Dict[str, Any], path: Path = LATEST_WINDOW_PATH) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(snapshot, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(path)
+    with json_writer_lock(path):
+        atomic_write_json(path, snapshot)
 
 
 def write_report(round_time: str, results: List[Dict],

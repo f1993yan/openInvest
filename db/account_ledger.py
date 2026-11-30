@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import sqlite3
 import threading
@@ -24,6 +25,14 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
 
 from utils.sqlite_lifecycle import close_wal_connection, configure_wal_connection, maintain_wal
+from utils.safe_persistence import atomic_write_json, json_writer_lock
+
+log = logging.getLogger(__name__)
+
+
+class TradeConflict(ValueError):
+    """A request reuses the identity of an incompatible recorded fill."""
+
 
 DB_PATH = os.path.join(os.path.dirname(__file__), "accounts.db")
 
@@ -125,6 +134,20 @@ class AccountLedger:
             """)
             _ensure_column(cur, "trades", "decision_id", "TEXT")
             _ensure_column(cur, "trades", "idempotency_key", "TEXT")
+            # Non-unique for compatibility with historical duplicate fills.
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_trades_account_decision "
+                        "ON trades(account, decision_id) WHERE decision_id IS NOT NULL")
+            # Protect inserts even from an older client without rewriting history.
+            cur.execute("""
+                CREATE TRIGGER IF NOT EXISTS prevent_duplicate_real_decision
+                BEFORE INSERT ON trades
+                WHEN NEW.account = 'real' AND NULLIF(NEW.decision_id, '') IS NOT NULL
+                     AND EXISTS (SELECT 1 FROM trades
+                                 WHERE account = NEW.account AND decision_id = NEW.decision_id)
+                BEGIN
+                    SELECT RAISE(ABORT, 'real decision already recorded');
+                END
+            """)
             cur.execute(
                 "CREATE UNIQUE INDEX IF NOT EXISTS idx_trades_idempotency "
                 "ON trades(idempotency_key) WHERE idempotency_key IS NOT NULL"
@@ -376,21 +399,23 @@ class AccountLedger:
                 return 0.0
             now = _now()
             released = 0.0
-            for row in rows:
-                amount = float(row["amount_cny"] or 0)
-                if amount <= 0:
-                    continue
-                released += amount
-                self.conn.execute(
-                    "UPDATE accounts SET cash_cny = cash_cny + ?, updated_at = ? WHERE account = ?",
-                    (amount, now, row["account"]),
-                )
-                self.conn.execute(
-                    "UPDATE cash_settlements SET status = 'settled', settled_at = ? WHERE id = ?",
-                    (now, row["id"]),
-                )
-            self.conn.commit()
-            if account == REAL_ACCOUNT or account is None:
+            with self.conn:
+                for row in rows:
+                    amount = float(row["amount_cny"] or 0)
+                    if amount <= 0:
+                        continue
+                    claimed = self.conn.execute(
+                        "UPDATE cash_settlements SET status = 'settled', settled_at = ? WHERE id = ? AND status = 'pending'",
+                        (now, row["id"]),
+                    )
+                    if not claimed.rowcount:
+                        continue
+                    self.conn.execute(
+                        "UPDATE accounts SET cash_cny = cash_cny + ?, updated_at = ? WHERE account = ?",
+                        (amount, now, row["account"]),
+                    )
+                    released += amount
+            if released and account in (REAL_ACCOUNT, None):
                 self.sync_to_config_and_snapshot()
             return released
 
@@ -820,6 +845,10 @@ class AccountLedger:
             ).fetchone()
         if row is None:
             return None
+        return self._recorded_trade(row)
+
+    @staticmethod
+    def _recorded_trade(row: sqlite3.Row) -> ExecutedTrade:
         return ExecutedTrade(
             account=row["account"],
             symbol=row["symbol"],
@@ -858,21 +887,37 @@ class AccountLedger:
             raise ValueError("direction must be BUY or SELL")
         if units <= 0 or price <= 0:
             raise ValueError("units and price must be positive")
+        requested_date = trade_date
         trade_date = trade_date or date.today().isoformat()
         decision_id = str(decision_id or "").strip() or None
         idempotency_key = str(idempotency_key or "").strip() or None
+        if account == REAL_ACCOUNT and decision_id and not idempotency_key:
+            idempotency_key = f"real:{decision_id}"
         with self._lock:
             self.settle_due_cash(account=account)
             self.conn.execute("BEGIN IMMEDIATE")
             try:
-                if idempotency_key:
-                    existing = self.conn.execute(
-                        "SELECT * FROM trades WHERE idempotency_key = ?",
-                        (idempotency_key,),
-                    ).fetchone()
-                    if existing is not None:
+                if idempotency_key or decision_id:
+                    # BEGIN IMMEDIATE makes the lookup and insertion one operation,
+                    # even across desktop/API connections and legacy key formats.
+                    matches = self.conn.execute(
+                        """SELECT * FROM trades WHERE idempotency_key = ?
+                           OR (account = ? AND decision_id = ?) LIMIT 2""",
+                        (idempotency_key, account, decision_id),
+                    ).fetchall()
+                    if matches:
+                        existing = matches[0]
+                        if (len(matches) != 1 or existing["account"] != account
+                                or existing["decision_id"] != decision_id
+                                or existing["symbol"] != symbol or existing["direction"] != direction
+                                or (account == REAL_ACCOUNT and
+                                    (existing["units"] != units or existing["price"] != price
+                                     or (requested_date and existing["trade_date"] != requested_date)))):
+                            raise TradeConflict("该决策或请求已记账，成交信息不一致；请核对原成交，未重复入账")
                         self.conn.commit()
-                        return self._trade_by_idempotency_key(idempotency_key)
+                        if account == REAL_ACCOUNT:
+                            self.sync_to_config_and_snapshot()
+                        return self._recorded_trade(existing)
 
                 holding = self._get_holding(account, symbol)
                 if holding is None:
@@ -1214,18 +1259,29 @@ class AccountLedger:
         if not config_path.exists():
             return
 
-        with self._lock:
-            try:
-                config = json.loads(config_path.read_text(encoding="utf-8"))
-            except Exception:
-                return
+        try:
+            self._publish_account_views(config_path, snapshot_path)
+        except Exception:
+            # SQLite has already committed. Reporting a failed trade here would
+            # invite another manual fill; keep the last complete projections.
+            log.exception("账户已入账，本地配置或快照刷新失败；请勿重复记账")
+
+    def _publish_account_views(self, config_path: Path, snapshot_path: Path) -> None:
+        with self._lock, json_writer_lock(config_path), json_writer_lock(snapshot_path):
+            config = json.loads(config_path.read_text(encoding="utf-8"))
 
             total_assets = float(config.get("total_assets", 0.0) or 0.0)
 
-            # Get cash from ledger
-            summary = self.account_summary(REAL_ACCOUNT)
-            config["cash"] = round(float(summary.get("available_cash_cny", 0.0) or 0.0), 2)
-            config["t2_pending_cash"] = round(float(summary.get("t2_pending_cash_cny", 0.0) or 0.0), 2)
+            # Read a single committed SQLite version without triggering settlement.
+            with self.conn:
+                self.conn.execute("BEGIN")
+                balance = self.conn.execute("SELECT cash_cny FROM accounts WHERE account = ?",
+                                            (REAL_ACCOUNT,)).fetchone()
+                if balance is None:
+                    return
+                config["cash"] = round(balance["cash_cny"], 2)
+                config["t2_pending_cash"] = round(self._pending_cash(REAL_ACCOUNT), 2)
+                ledger_holdings = self.list_holdings(REAL_ACCOUNT)
 
             # Create map of existing config details (holdings & watchlist) to preserve target_position_pct, sector_source, etc.
             existing_details = {}
@@ -1238,7 +1294,6 @@ class AccountLedger:
             new_holdings = []
             new_watchlist = []
 
-            ledger_holdings = self.list_holdings(REAL_ACCOUNT)
             for h in ledger_holdings:
                 sym = str(h["symbol"]).strip().upper()
                 # Start with existing config item details if present to preserve other keys
@@ -1281,83 +1336,59 @@ class AccountLedger:
                 config["watchlist"] = new_watchlist
 
             # Write config to disk
-            config_path.write_text(json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8")
+            atomic_write_json(config_path, config)
 
             # Update snapshot without destroying the current monitor results.
             # Rebuilding from config here drops all other actionable cards after
             # the user records one trade, so preserve existing rows and only
             # refresh account-backed fields.
+            snapshot = json.loads(snapshot_path.read_text(encoding="utf-8")) if snapshot_path.exists() else None
+            if snapshot is None or (ledger_holdings and not snapshot.get("rows")):
+                from scripts.monitor_window_services import _snapshot_from_config
+
+                snapshot = _snapshot_from_config(config, {}, config_path, "实时同步账本数据")
+            else:
+                holding_by_symbol = {
+                    str(h["symbol"]).strip().upper(): h
+                    for h in ledger_holdings
+                }
+                for row in snapshot.get("rows") or []:
+                    sym = str(row.get("symbol") or "").strip().upper()
+                    holding = holding_by_symbol.get(sym)
+                    if not holding:
+                        continue
+                    units = float(holding.get("units") or 0.0)
+                    avg_cost = float(holding.get("avg_cost") or 0.0)
+                    row["units"] = round(units, 4)
+                    row["cost"] = avg_cost if units > 0 else 0.0
+                    row["position_pct"] = round((units * avg_cost) / total_assets * 100.0, 4) if total_assets > 0 else 0.0
+                    row["is_holding"] = units > 0
+                    row["market"] = holding.get("market") or row.get("market", "a")
+                    row["sector"] = holding.get("sector") or row.get("sector", "")
+                    row["industry"] = holding.get("industry") or row.get("industry", "")
+                    row["min_lot_size"] = int(holding.get("min_lot_size") or row.get("min_lot_size") or 100)
+                counts = dict(snapshot.get("counts") or {})
+                rows = list(snapshot.get("rows") or [])
+                counts.update({
+                    "symbols": len(rows),
+                    "action_required": sum(1 for row in rows if row.get("state") == "action_required"),
+                    "errors": sum(1 for row in rows if not row.get("success", True)),
+                })
+                snapshot["counts"] = counts
+                snapshot["generated_at"] = datetime.now().isoformat(timespec="seconds")
+                snapshot["message"] = "实时同步账本数据"
+            snapshot["cash_cny"] = config["cash"]
+            snapshot["available_cash_cny"] = config["cash"]
+            snapshot["t2_pending_cash_cny"] = config["t2_pending_cash"]
+            snapshot["total_cash_cny"] = round(config["cash"] + config["t2_pending_cash"], 2)
+            snapshot["total_assets_cny"] = round(total_assets, 2)
             try:
-                snapshot = None
-                if snapshot_path.exists():
-                    try:
-                        loaded = json.loads(snapshot_path.read_text(encoding="utf-8"))
-                        if isinstance(loaded, dict) and isinstance(loaded.get("rows"), list):
-                            snapshot = loaded
-                    except Exception:
-                        snapshot = None
-                if snapshot is None:
-                    from scripts.monitor_window_services import _load_config_snapshot
+                from jobs.trading_mode import DEFAULT_TRADING_MODE, trading_mode_payload
 
-                    snapshot = _load_config_snapshot("实时同步账本数据", source_path=snapshot_path)
-                else:
-                    if ledger_holdings and not (snapshot.get("rows") or []):
-                        from scripts.monitor_window_services import _load_config_snapshot
-
-                        snapshot = _load_config_snapshot("实时同步账本数据", source_path=snapshot_path)
-                    if snapshot is None:
-                        snapshot = {"rows": []}
-                    holding_by_symbol = {
-                        str(h["symbol"]).strip().upper(): h
-                        for h in ledger_holdings
-                    }
-                    for row in snapshot.get("rows") or []:
-                        sym = str(row.get("symbol") or "").strip().upper()
-                        holding = holding_by_symbol.get(sym)
-                        if not holding:
-                            continue
-                        units = float(holding.get("units") or 0.0)
-                        avg_cost = float(holding.get("avg_cost") or 0.0)
-                        row["units"] = round(units, 4)
-                        row["cost"] = avg_cost if units > 0 else 0.0
-                        row["position_pct"] = round((units * avg_cost) / total_assets * 100.0, 4) if total_assets > 0 else 0.0
-                        row["is_holding"] = units > 0
-                        row["market"] = holding.get("market") or row.get("market", "a")
-                        row["sector"] = holding.get("sector") or row.get("sector", "")
-                        row["industry"] = holding.get("industry") or row.get("industry", "")
-                        row["min_lot_size"] = int(holding.get("min_lot_size") or row.get("min_lot_size") or 100)
-                    counts = dict(snapshot.get("counts") or {})
-                    rows = list(snapshot.get("rows") or [])
-                    counts.update({
-                        "symbols": len(rows),
-                        "action_required": sum(1 for row in rows if row.get("state") == "action_required"),
-                        "errors": sum(1 for row in rows if not row.get("success", True)),
-                    })
-                    snapshot["counts"] = counts
-                    snapshot["generated_at"] = datetime.now().isoformat(timespec="seconds")
-                    snapshot["message"] = "实时同步账本数据"
-                snapshot["cash_cny"] = config["cash"]
-                snapshot["available_cash_cny"] = config["cash"]
-                snapshot["t2_pending_cash_cny"] = config["t2_pending_cash"]
-                snapshot["total_cash_cny"] = round(config["cash"] + config["t2_pending_cash"], 2)
-                snapshot["total_assets_cny"] = round(total_assets, 2)
-                try:
-                    from jobs.trading_mode import DEFAULT_TRADING_MODE, trading_mode_payload
-
-                    snapshot["trading_mode"] = trading_mode_payload(config.get("trading_mode", DEFAULT_TRADING_MODE))
-                except Exception:
-                    pass
-                snapshot_path.parent.mkdir(parents=True, exist_ok=True)
-                tmp_snapshot = snapshot_path.with_suffix(".tmp")
-                tmp_snapshot.write_text(json.dumps(snapshot, ensure_ascii=False, indent=2), encoding="utf-8")
-                tmp_snapshot.replace(snapshot_path)
+                snapshot["trading_mode"] = trading_mode_payload(config.get("trading_mode", DEFAULT_TRADING_MODE))
             except Exception:
-                # If it fails, delete snapshot so it's rebuilt on next load
-                if snapshot_path.exists():
-                    try:
-                        snapshot_path.unlink()
-                    except Exception:
-                        pass
+                pass
+            atomic_write_json(snapshot_path, snapshot)
 
 
 def _validate_account(account: str) -> None:
@@ -1498,9 +1529,6 @@ def trigger_background_backfill(symbols: List[str]) -> None:
 
 
 def _bg_backfill_task(symbols: List[str]) -> None:
-    import time
-    import json
-    from pathlib import Path
     try:
         from utils.akshare_data import get_history_data
         from scripts.monitor_window_services import _compute_tech_from_local_history
@@ -1523,33 +1551,20 @@ def _bg_backfill_task(symbols: List[str]) -> None:
         try:
             project_root = Path(__file__).resolve().parent.parent
             snapshot_path = project_root / "data" / "market_monitor" / "latest_window.json"
-            if snapshot_path.exists():
-                time.sleep(0.5)
-                with open(snapshot_path, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                
-                rows = data.get("rows", [])
-                snapshot_updated = False
-                for row in rows:
-                    row_sym = str(row.get("symbol") or "").strip().upper()
-                    if row_sym in symbols:
-                        tech = _compute_tech_from_local_history(row_sym)
-                        if tech and (tech.get("ma20") is not None or tech.get("ma120") is not None):
-                            row["technical"] = {
-                                "regime": row.get("technical", {}).get("regime", "等待交易时段监控刷新"),
-                                "quant_view": row.get("technical", {}).get("quant_view", ""),
-                                "market_data_excerpt": row.get("technical", {}).get("market_data_excerpt", ""),
-                                "entry_exit_model": row.get("technical", {}).get("entry_exit_model", ""),
-                                "low_confidence": row.get("technical", {}).get("low_confidence", True),
-                                "ma20": tech.get("ma20"),
-                                "ma120": tech.get("ma120"),
-                                "atr_pct": tech.get("atr_pct"),
-                                "expected_return_pct": row.get("technical", {}).get("expected_return_pct", 0.0)
-                            }
-                            snapshot_updated = True
-                
-                if snapshot_updated:
-                    with open(snapshot_path, "w", encoding="utf-8") as f:
-                        json.dump(data, f, ensure_ascii=False, indent=2)
+            if not snapshot_path.exists():
+                return
+            technicals = {sym: _compute_tech_from_local_history(sym) for sym in symbols}
+            with json_writer_lock(snapshot_path):
+                data = json.loads(snapshot_path.read_text(encoding="utf-8"))
+                changed = False
+                for row in data.get("rows") or []:
+                    tech = technicals.get(str(row.get("symbol") or "").strip().upper())
+                    if tech and (tech.get("ma20") is not None or tech.get("ma120") is not None):
+                        values = dict(row.get("technical") or {})
+                        values.update({key: tech.get(key) for key in ("ma20", "ma120", "atr_pct")})
+                        row["technical"] = values
+                        changed = True
+                if changed:
+                    atomic_write_json(snapshot_path, data)
         except Exception:
-            pass
+            log.exception("历史指标回填未能刷新快照，保留旧文件")

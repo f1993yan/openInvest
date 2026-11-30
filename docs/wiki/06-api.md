@@ -294,7 +294,7 @@ POST body schema：
 |--------|------|------|
 | GET | `/api/accounts/real/decisions` | 只返回 real 决策；不公开影子账户决策 |
 | POST | `/api/accounts/real/decisions/{decision_id}/response` | 记录接受/拒绝及原因 |
-| POST | `/api/accounts/real/trades` | `decision_id` / `idempotency_key` 均为可选，旧客户端请求不变 |
+| POST | `/api/accounts/real/trades` | 建议成交传 `decision_id`；手动成交重试应复用 `idempotency_key`。同一决策或请求以相同成交信息重试时返回原记录，参数冲突返回 HTTP 409。两者都不传时按独立手动成交处理。 |
 | POST | `/api/config/account_ledger` | 校验、备份并原子恢复；`force=true` 可显式接受空账本 |
 | GET | `/api/config/account_ledger` | SQLite online backup 一致快照，不直接裸拷贝 WAL 主文件 |
 

@@ -658,10 +658,9 @@ async def snapshot_accounts(body: AccountSnapshotRequest = Body(default=AccountS
 
 @app.post("/api/accounts/real/trades")
 async def record_real_account_trade(body: AccountTradeRequest = Body(...)) -> Dict[str, Any]:
+    from db.account_ledger import TradeConflict
+
     try:
-        idempotency_key = body.idempotency_key
-        if body.decision_id and not idempotency_key:
-            idempotency_key = f"api-user:{body.decision_id}:{body.direction}:{body.units:g}"
         trade = _get_account_ledger().apply_user_trade(
             symbol=body.symbol,
             direction=body.direction,
@@ -670,8 +669,10 @@ async def record_real_account_trade(body: AccountTradeRequest = Body(...)) -> Di
             trade_date=body.trade_date,
             note=body.note or "",
             decision_id=body.decision_id,
-            idempotency_key=idempotency_key,
+            idempotency_key=body.idempotency_key,
         )
+    except TradeConflict as e:
+        raise HTTPException(status_code=409, detail=str(e)) from e
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     return {"ok": True, "trade": trade.__dict__}
@@ -1457,34 +1458,27 @@ async def import_monitor_config(
 ):
     """导入/覆盖仓位及自选标的配置文件 (market_monitor_config.json)
 
-    写文件立即返回（~ms），账本重建和快照清理在后台执行，避免客户端超时。
+    写文件立即返回，账本与快照在后台刷新；失败时保留旧快照。
     """
     try:
-        from utils.safe_persistence import backup_and_atomic_write_json
+        from utils.safe_persistence import backup_and_atomic_write_json, json_writer_lock
 
-        _validate_monitor_config(config, force=force)
-        backup = backup_and_atomic_write_json(
-            MONITOR_CONFIG_PATH,
-            config,
-            reason="api-monitor-config-import",
-        )
+        with json_writer_lock(MONITOR_CONFIG_PATH):
+            _validate_monitor_config(config, force=force)
+            backup = backup_and_atomic_write_json(
+                MONITOR_CONFIG_PATH, config, reason="api-monitor-config-import",
+            )
 
-        def _refresh_ledger_and_cleanup():
+        def _refresh_imported_views():
             try:
                 _ledger = _get_account_ledger()
                 _ledger.ensure_initialized(config)
+                _refresh_monitor_snapshot("monitor_config_imported")
                 log.info("Ledger refreshed from imported monitor config without destructive reset")
             except Exception as le:
                 log.warning(f"Failed to refresh ledger after import: {le}")
-            try:
-                from scripts.monitor_window_constants import DEFAULT_SNAPSHOT
-                if DEFAULT_SNAPSHOT.exists():
-                    DEFAULT_SNAPSHOT.unlink()
-                    log.info("Stale snapshot file deleted after config import")
-            except Exception as se:
-                log.warning(f"Failed to delete stale snapshot file: {se}")
 
-        background_tasks.add_task(_refresh_ledger_and_cleanup)
+        background_tasks.add_task(_refresh_imported_views)
         return {
             "ok": True,
             "message": "Monitor configuration saved, refreshing ledger in background",
@@ -1546,7 +1540,7 @@ def _refresh_monitor_snapshot(reason: str = "holding_changed") -> None:
         from scripts.monitor_window_services import _load_config_snapshot, _write_snapshot
         from scripts.monitor_window_constants import DEFAULT_SNAPSHOT
 
-        snapshot = _load_config_snapshot(reason, source_path=DEFAULT_SNAPSHOT)
+        snapshot = _load_config_snapshot(reason, source_path=DEFAULT_SNAPSHOT, strict=True)
         _write_snapshot(DEFAULT_SNAPSHOT, snapshot)
         rows = snapshot.get("rows", [])
         log.info(f"Monitor snapshot refreshed ({reason}): {len(rows)} symbols")
