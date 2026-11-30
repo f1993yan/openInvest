@@ -3375,6 +3375,8 @@ class AccountTradeRequest(BaseModel):
     price: float = Field(..., gt=0)
     trade_date: Optional[str] = Field(None, pattern=r"^\d{4}-\d{2}-\d{2}$")
     note: Optional[str] = Field(None, max_length=512)
+    decision_id: Optional[str] = Field(None, min_length=8, max_length=128)
+    idempotency_key: Optional[str] = Field(None, min_length=8, max_length=256)
 
 
 class AccountSnapshotRequest(BaseModel):
@@ -3403,6 +3405,8 @@ async def list_dual_accounts() -> Dict[str, Any]:
 @app.post("/api/accounts/real/trades", tags=["accounts"])
 async def record_real_account_trade(body: AccountTradeRequest = Body(...)) -> Dict[str, Any]:
     """用户明确告知真实账户成交后，才更新真实账户。"""
+    from db.account_ledger import TradeConflict
+
     try:
         trade = _get_account_ledger().apply_user_trade(
             symbol=body.symbol,
@@ -3411,7 +3415,11 @@ async def record_real_account_trade(body: AccountTradeRequest = Body(...)) -> Di
             price=body.price,
             trade_date=body.trade_date,
             note=body.note or "",
+            decision_id=body.decision_id,
+            idempotency_key=body.idempotency_key,
         )
+    except TradeConflict as e:
+        raise HTTPException(status_code=409, detail=str(e)) from e
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     return {"ok": True, "trade": trade.__dict__}

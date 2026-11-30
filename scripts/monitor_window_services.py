@@ -8,6 +8,7 @@ import os
 import subprocess
 from datetime import datetime
 from pathlib import Path
+from utils.safe_persistence import atomic_write_json, json_writer_lock
 from typing import Any, Dict, List, Optional
 
 from scripts.monitor_window_constants import (
@@ -359,42 +360,34 @@ def _current_action_email_enabled() -> bool:
         return True
 
 
-def _set_action_email_enabled(enabled: bool) -> bool:
-    value = bool(enabled)
+def _persist_monitor_setting(key: str, value: Any, display: Any, message: str) -> None:
     from jobs.market_monitor import CONFIG_PATH, load_config
 
-    config = load_config()
-    config["monitor_action_email_enabled"] = value
-    CONFIG_PATH.write_text(json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8")
-    snapshot_path = ROOT / "data" / "market_monitor" / "latest_window.json"
-    try:
-        payload = json.loads(snapshot_path.read_text(encoding="utf-8")) if snapshot_path.exists() else {}
-    except Exception:
-        payload = {}
-    if isinstance(payload, dict) and payload:
-        payload["monitor_action_email_enabled"] = value
-        payload["message"] = f"执行邮件已{'开启' if value else '关闭'}"
-        _write_snapshot(snapshot_path, payload)
+    path = ROOT / "data" / "market_monitor" / "latest_window.json"
+    with json_writer_lock(CONFIG_PATH), json_writer_lock(path):
+        config = load_config()
+        config[key] = value
+        atomic_write_json(CONFIG_PATH, config)
+        if path.exists():
+            try:
+                payload = json.loads(path.read_text(encoding="utf-8"))
+                payload.update({key: display, "message": message})
+                atomic_write_json(path, payload)
+            except (OSError, ValueError):
+                log.exception("设置已保存；未能刷新快照，保留旧文件")
+
+
+def _set_action_email_enabled(enabled: bool) -> bool:
+    value = bool(enabled)
+    _persist_monitor_setting("monitor_action_email_enabled", value, value, f"执行邮件已{'开启' if value else '关闭'}")
     return value
 
 
 def _set_trading_mode(mode: str) -> Dict[str, str]:
     normalized = normalize_trading_mode(mode)
-    from jobs.market_monitor import CONFIG_PATH, load_config
-
-    config = load_config()
-    config["trading_mode"] = normalized
-    CONFIG_PATH.write_text(json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8")
-    snapshot_path = ROOT / "data" / "market_monitor" / "latest_window.json"
-    try:
-        payload = json.loads(snapshot_path.read_text(encoding="utf-8")) if snapshot_path.exists() else {}
-    except Exception:
-        payload = {}
-    if isinstance(payload, dict) and payload:
-        payload["trading_mode"] = trading_mode_payload(normalized)
-        payload["message"] = f"交易模式已切换为{trading_mode_label(normalized)}"
-        _write_snapshot(snapshot_path, payload)
-    return trading_mode_payload(normalized)
+    display = trading_mode_payload(normalized)
+    _persist_monitor_setting("trading_mode", normalized, display, f"交易模式已切换为{trading_mode_label(normalized)}")
+    return display
 
 
 def _cash_ratio(cash: Any, total_assets: Any) -> float:
@@ -492,11 +485,6 @@ def _execute_user_trade_from_row(row: Dict[str, Any], lots: float) -> Dict[str, 
 
     operation = row.get("operation") or {}
     decision_id = str(row.get("decision_id") or operation.get("decision_id") or "").strip() or None
-    idempotency_key = (
-        f"user:{decision_id}:{direction}:{units}"
-        if decision_id
-        else f"user-manual:{symbol}:{direction}:{units}:{datetime.now().isoformat(timespec='microseconds')}"
-    )
     from contextlib import ExitStack
     with AccountLedger() as ledger, ExitStack() as locks:
         config = load_config()
@@ -516,6 +504,8 @@ def _execute_user_trade_from_row(row: Dict[str, Any], lots: float) -> Dict[str, 
                     or audit.get("plan_revision") != fresh.get("plan_revision")
                     or direction != fresh_direction or units > _safe_num(fresh.get("units"))):
                 raise ValueError("推荐计划或可执行数量已变化，请刷新后再确认；已成交也可通过手动记账录入")
+        if not decision_id:
+            raise ValueError("推荐缺少决策编号，请刷新后再确认；已成交可通过手动记账录入")
         trade = ledger.apply_user_trade(
             symbol=symbol,
             direction=direction,
@@ -523,7 +513,6 @@ def _execute_user_trade_from_row(row: Dict[str, Any], lots: float) -> Dict[str, 
             price=price,
             note="monitor_window_user_confirmed",
             decision_id=decision_id,
-            idempotency_key=idempotency_key,
         )
     name = price_info.get("name") or row.get("name") or symbol
     return {
@@ -668,33 +657,20 @@ def _short(text: Any, limit: int = 100) -> str:
 
 
 def _load_snapshot(path: Path) -> Dict[str, Any]:
-    fallback = _load_config_snapshot(f"暂无监控快照: {path}", source_path=path)
-    if not path.exists():
-        try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(json.dumps(fallback, ensure_ascii=False, indent=2), encoding="utf-8")
-        except Exception:
-            pass
-        return fallback
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
-        if _looks_like_sample_snapshot(payload):
-            clean_snap = _load_config_snapshot("忽略旧示例快照，已改用本地持仓配置", source_path=path)
-            try:
-                path.write_text(json.dumps(clean_snap, ensure_ascii=False, indent=2), encoding="utf-8")
-            except Exception:
-                pass
-            return clean_snap
-        return payload
-    except Exception as exc:  # noqa: BLE001
-        return _load_config_snapshot(f"读取监控快照失败: {type(exc).__name__}: {exc}", source_path=path)
+    except FileNotFoundError:
+        return _load_config_snapshot(f"暂无监控快照: {path}", source_path=path)
+    except (OSError, ValueError) as exc:
+        return _load_config_snapshot(f"读取监控快照失败: {exc}", source_path=path)
+    if _looks_like_sample_snapshot(payload):
+        return _load_config_snapshot("忽略旧示例快照，已改用本地持仓配置", source_path=path)
+    return payload
 
 
 def _write_snapshot(path: Path, payload: Dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(path)
+    with json_writer_lock(path):
+        atomic_write_json(path, payload)
 
 
 def _recount_snapshot_rows(payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -734,11 +710,13 @@ def _merge_snapshot_row(payload: Dict[str, Any], row: Dict[str, Any]) -> Dict[st
 
 
 def _update_snapshot_row(path: Path, row: Dict[str, Any]) -> Dict[str, Any]:
-    payload = _load_snapshot(path)
-    payload = _merge_snapshot_row(payload, row)
-    _write_snapshot(path, payload)
-    return payload
-
+    # Building a fallback can touch the ledger; never do it under the file lock.
+    fallback = _load_snapshot(path)
+    with json_writer_lock(path):
+        current = json.loads(path.read_text(encoding="utf-8")) if path.exists() else fallback
+        payload = _merge_snapshot_row(fallback if _looks_like_sample_snapshot(current) else current, row)
+        atomic_write_json(path, payload)
+        return payload
 
 
 def _looks_like_sample_snapshot(payload: Dict[str, Any]) -> bool:
@@ -750,7 +728,7 @@ def _looks_like_sample_snapshot(payload: Dict[str, Any]) -> bool:
     )
 
 
-def _load_config_snapshot(message: str = "", *, source_path: Optional[Path] = None) -> Dict[str, Any]:
+def _load_config_snapshot(message: str = "", *, source_path: Optional[Path] = None, strict: bool = False) -> Dict[str, Any]:
     try:
         from jobs.market_monitor import fetch_sina_prices, load_config
         from jobs.market_monitor import CONFIG_PATH
@@ -760,31 +738,35 @@ def _load_config_snapshot(message: str = "", *, source_path: Optional[Path] = No
         stocks = list(config.get("holdings") or []) + list(config.get("watchlist") or [])
         symbols = [str(stock.get("symbol") or "").strip() for stock in stocks if stock.get("symbol")]
         prices = fetch_sina_prices(symbols) if symbols else {}
-    except SystemExit:
+    except (Exception, SystemExit) as exc:
+        if strict:
+            raise ValueError("未能从配置构建监控快照") from exc
         config = {}
-        stocks = []
-        prices = {}
-        timestamp_path = source_path
-    except Exception:
-        config = {}
-        stocks = []
         prices = {}
         timestamp_path = source_path
 
-    total_assets = _safe_num(config.get("total_assets"))
-    rows = [_config_stock_row(stock, prices.get(str(stock.get("symbol") or "").strip()) or {}, total_assets) for stock in stocks]
     cash = _safe_num(config.get("cash"))
     t2_pending_cash = _safe_num(config.get("t2_pending_cash"))
     try:
         from db.account_ledger import AccountLedger, REAL_ACCOUNT
 
-        ledger = AccountLedger()
-        ledger.ensure_initialized(config)
-        summary = ledger.account_summary(REAL_ACCOUNT)
-        cash = _safe_num(summary.get("cash_cny"), cash)
-        t2_pending_cash = _safe_num(summary.get("t2_pending_cash_cny"), t2_pending_cash)
+        if config:
+            with AccountLedger() as ledger:
+                ledger.ensure_initialized(config)
+                summary = ledger.account_summary(REAL_ACCOUNT)
+                cash = _safe_num(summary.get("cash_cny"), cash)
+                t2_pending_cash = _safe_num(summary.get("t2_pending_cash_cny"), t2_pending_cash)
     except Exception:
         pass
+    return _snapshot_from_config({**config, "cash": cash, "t2_pending_cash": t2_pending_cash}, prices, timestamp_path, message)
+
+
+def _snapshot_from_config(config: Dict, prices: Dict, timestamp_path: Optional[Path], message: str) -> Dict[str, Any]:
+    total_assets = _safe_num(config.get("total_assets"))
+    stocks = list(config.get("holdings") or []) + list(config.get("watchlist") or [])
+    rows = [_config_stock_row(stock, prices.get(str(stock.get("symbol") or "").strip()) or {}, total_assets) for stock in stocks]
+    cash = _safe_num(config.get("cash"))
+    t2_pending_cash = _safe_num(config.get("t2_pending_cash"))
     return {
         "version": 1,
         "generated_at": _file_timestamp(timestamp_path),

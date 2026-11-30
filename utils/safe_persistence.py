@@ -52,6 +52,15 @@ def atomic_write_json(path: Path, payload: Any) -> None:
     )
 
 
+def json_writer_lock(path: Path):
+    """Serialize a read/modify/replace cycle on a stable sibling lock file."""
+    import portalocker
+
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return portalocker.Lock(str(path) + ".lock", mode="a", timeout=10)
+
+
 def sqlite_online_backup(source: Path, destination: Path) -> None:
     """Create a transactionally consistent SQLite copy, including WAL pages."""
     source = Path(source).resolve()

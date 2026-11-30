@@ -8,7 +8,7 @@ from pathlib import Path
 
 from core.transaction_cost_portfolio import MODEL_KEY
 from services.ashare_allocation import STATE_PATH, TZ, is_ashare, prepare_account_plan, preview_active_decision
-from utils.safe_persistence import atomic_write_json, create_backup_manifest
+from utils.safe_persistence import atomic_write_json, create_backup_manifest, json_writer_lock
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -47,11 +47,13 @@ def main() -> None:
             plans[account] = {"model": plan["model"], "revision": plan["revision"],
                               "solver_status": plan["solver"]["status"], "effective_at": plan["effective_at"],
                               "created_at": plan["created_at"], "data_as_of": plan["data_as_of"]}
-        raw_config = json.loads(config_path.read_text(encoding="utf-8"))
-        raw_config["ashare_allocation_model"] = MODEL_KEY
-        atomic_write_json(config_path, raw_config)
+        with json_writer_lock(config_path):
+            raw_config = json.loads(config_path.read_text(encoding="utf-8"))
+            raw_config["ashare_allocation_model"] = MODEL_KEY
+            atomic_write_json(config_path, raw_config)
         if snapshot_path.exists():
-            snapshot = json.loads(snapshot_path.read_text(encoding="utf-8"))
+            original = snapshot_path.read_bytes()
+            snapshot = json.loads(original)
             planned = set()
             for row in snapshot.get("rows", []):
                 symbol = str(row.get("symbol", ""))
@@ -70,7 +72,11 @@ def main() -> None:
             snapshot.setdefault("counts", {})["action_required"] = len(snapshot["actionable"])
             snapshot["allocation_model"] = MODEL_KEY
             snapshot["allocation_activated_at"] = datetime.now(TZ).isoformat(timespec="seconds")
-            atomic_write_json(snapshot_path, snapshot)
+            with json_writer_lock(snapshot_path):
+                if snapshot_path.read_bytes() == original:
+                    atomic_write_json(snapshot_path, snapshot)
+                else:
+                    raise RuntimeError("计划已保存；快照期间已更新，已保留较新的快照")
         inventory_unchanged = before_inventory == inventory_fingerprint()
         trades_placed = ledger.conn.execute("SELECT COUNT(*) FROM trades").fetchone()[0]-before_trades
         if not inventory_unchanged or trades_placed:
