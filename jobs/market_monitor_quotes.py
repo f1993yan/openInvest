@@ -200,6 +200,14 @@ def schedule_behavioral_factor_targets(
     score_time = score_updated_at or calculation_time.isoformat(timespec="seconds")
     effective_at = _next_behavioral_session_open(calculation_time)
     targets = _factor_targets(assessments)
+    if state_file.exists() and not previous:
+        raise ValueError("unreadable_target_state")
+    for prior in (previous, previous.get("pending_target_update") or {}):
+        for s, t in (prior.get("targets") or {}).items():
+            score = assessments.get(s)
+            reason = score.get("reason") if isinstance(score, dict) else getattr(score, "reason", "")
+            if t.get("selected") and reason == "insufficient_history":
+                raise ValueError("previous_member_history_unavailable")
     pending = {
         "rebalance_date": str(latest_date or ""),
         "score_updated_at": score_time,
@@ -227,6 +235,25 @@ def schedule_behavioral_factor_targets(
         state.pop("pending_target_update", None)
     atomic_write_json(state_file, state)
     return state
+
+
+def apply_frozen_membership(assessments, targets, revision, reason_suffix=""):
+    """Missing scores are not a membership event. The activated target is authoritative."""
+    from core.ashare_behavioral_factor import AShareBehavioralAssessment
+
+    if not revision or not targets:
+        return {}
+    members = sorted(s for s, t in targets.items() if t.get("selected"))
+    result = {}
+    for s in sorted(set(assessments) | set(members)):
+        score = assessments.get(s) or AShareBehavioralAssessment(symbol=s)
+        result[s] = {
+            **score.as_dict(), "selected": s in members,
+            "target_weight_pct": float((targets.get(s) or {}).get("target_weight_pct") or 0),
+            "target_revision": revision, "active_target_members": members,
+            "reason": score.reason + reason_suffix,
+        }
+    return result
 
 
 def build_behavioral_factor_context(
@@ -266,6 +293,9 @@ def build_behavioral_factor_context(
 
     state_file = state_path or (_PROJECT_ROOT / "data" / "behavioral_factor_state.json")
     previous = _read_behavioral_state(state_file)
+    if state_file.exists() and not previous:
+        log.warning("行为因子目标状态不可读；不重建或推断调仓名单")
+        return {}
     calculation_time = (now or datetime.now(BEHAVIORAL_TIMEZONE)).astimezone(
         BEHAVIORAL_TIMEZONE
     )
@@ -286,6 +316,12 @@ def build_behavioral_factor_context(
         not scheduled_policy
         and (not previous_targets or not previous_date or sessions_since >= BEHAVIORAL_REBALANCE_SESSIONS)
     )
+    if refresh_targets and (set(histories) != set(symbols) or any(
+        t.get("selected") and s in symbols and assessments[s].reason == "insufficient_history"
+        for s, t in previous_targets.items() if s in assessments
+    )):
+        log.warning("因子输入不完整；保留已生效目标")
+        refresh_targets = False
     state_semantics = {
         "selection_scope": "factor_model_target_portfolio",
         "represents_account_holdings": False,
@@ -317,7 +353,7 @@ def build_behavioral_factor_context(
                 "targets": targets,
             })
         except Exception as exc:
-            log.warning(f"A股行为因子调仓状态写入失败，本轮结果仍可使用: {exc}")
+            log.warning(f"A股行为因子调仓状态写入失败，继续以原生效名单为准: {exc}")
     else:
         targets = previous_targets
         if any(previous.get(key) != value for key, value in state_semantics.items()):
@@ -325,22 +361,10 @@ def build_behavioral_factor_context(
                 atomic_write_json(state_file, {**previous, **state_semantics})
             except Exception as exc:
                 log.warning(f"A股行为因子调仓状态语义迁移失败，本轮结果仍可使用: {exc}")
-        assessments = {
-            symbol: replace(
-                assessment,
-                selected=bool((targets.get(symbol) or {}).get("selected", False)),
-                target_weight_pct=float((targets.get(symbol) or {}).get("target_weight_pct", 0.0) or 0.0),
-                reason=(
-                    assessment.reason
-                    + f";target_membership_frozen_from_{previous_date}_{sessions_since}_of_5_sessions"
-                ),
-            )
-            for symbol, assessment in assessments.items()
-        }
     active = _read_behavioral_state(state_file)
     revision = str(active.get("targets_effective_at") or active.get("rebalance_date") or "")
-    return {symbol: {**assessment.as_dict(), "target_revision": revision}
-            for symbol, assessment in assessments.items()}
+    suffix = "" if refresh_targets else f";target_membership_frozen_from_{previous_date}_{sessions_since}_of_5_sessions"
+    return apply_frozen_membership(assessments, active.get("targets") or {}, revision, suffix)
 
 
 def _last_completed_hk_date() -> str:

@@ -93,6 +93,41 @@ def test_partial_fill_remainder_and_opposite_trade_cancellation():
     assert reconcile_plan(p, trades, [{"symbol": "600001", "units": 100}])["orders"]["600001"]["remaining_units"] == 0
 
 
+def test_short_risk_input_only_exits_verified_nonmembers_then_recovers(tmp_path):
+    f = factors()
+    for row in f.values():
+        row["active_target_members"] = sorted(f)
+    held = [{"symbol":"600005","market":"a","units":250},{"symbol":"600001","market":"a","units":120}]
+    prices = {s: {"price":10} for s in [*f, "600005"]}
+    common = dict(account="test", holdings=held, trades=[], cash=100000, pending_cash=0,
+                  prices=prices, factors=f, state_path=tmp_path/"state.json", now=NOW)
+    partial = prepare_account_plan(**common, history_loader=lambda s:histories(s).tail(126))
+    assert partial["exit_only"] and partial["solver"]["input_error"] == "insufficient_covariance_history"
+    assert all(partial["orders"][s]["remaining_units"] == 0 for s in f)
+    assert partial["orders"]["600005"]["remaining_units"] == -250
+    checks = dict(plan=partial, symbol="600005", holdings=held, cash=100000, now=NOW)
+    decision = plan_decision(**checks, price_info={"price":10}, trades=[
+        {"id":0,"symbol":"600005","direction":"BUY","units":100,"trade_date":NOW.date().isoformat()}])
+    assert decision["units"] == 150
+    for info in ({"price":10,"is_stale":True},{"price":10,"change_pct":-10}):
+        assert plan_decision(**checks, price_info=info, trades=[])["units"] == 0
+    trades = [{"id":1,"symbol":"600005","direction":"BUY","units":100,
+               "source":"user_explicit","trade_date":NOW.date().isoformat()}]
+    full = prepare_account_plan(**{**common,"trades":trades},history_loader=histories)
+    assert not full["exit_only"] and full["orders"]["600005"]["remaining_units"] == 0
+    assert full["orders"]["600005"]["cancel_reason"] == "manual_opposite_trade"
+
+
+def test_inconsistent_active_members_are_not_exit_authority(tmp_path):
+    f = factors()
+    for row in f.values():
+        row["active_target_members"] = sorted(f)
+    del f["600001"]
+    with pytest.raises(ValueError, match="inconsistent_target_membership"):
+        prepare_account_plan(account="test",holdings=[],trades=[],cash=10000,pending_cash=0,
+            prices={},factors=f,state_path=tmp_path/"state.json",now=NOW,history_loader=histories)
+
+
 def test_t1_market_hours_limits_and_missing_state(tmp_path):
     plan = {"revision": "x", "week": [2026, 44], "effective_at": "2026-10-26T09:30:00+08:00",
             "orders": {"600001": {"remaining_units": -150}}, "observed_units": {"600001": 150}}
