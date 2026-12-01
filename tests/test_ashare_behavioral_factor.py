@@ -201,6 +201,32 @@ def test_sunday_factor_scores_are_scheduled_for_next_session(tmp_path):
     assert scheduled["pending_target_update"]["targets_effective_at"] == "2026-10-12T09:30+08:00"
 
 
+def test_missing_frozen_member_is_not_reclassified_as_an_exit(tmp_path, monkeypatch):
+    from jobs.market_monitor_quotes import apply_frozen_membership
+    from core.ashare_behavioral_factor import AShareBehavioralAssessment
+    from services.ashare_allocation import _revision
+
+    targets = {"600001": {"selected": True, "target_weight_pct": 30},
+               "600002": {"selected": False, "target_weight_pct": 0}}
+    scores = {s: AShareBehavioralAssessment(symbol=s, low_confidence=False) for s in targets}
+    full = apply_frozen_membership(scores, targets, "version1")
+    del scores["600001"]
+    sparse = apply_frozen_membership(scores, targets, "version1")
+    assert sparse["600001"]["selected"] and sparse["600001"]["low_confidence"]
+    assert sparse["600001"]["target_weight_pct"] == 30
+    assert _revision(full,"2026-10-30","active_profit") == _revision(sparse,"2026-10-30","active_profit")
+    assert apply_frozen_membership(scores, {}, "") == {}
+
+    state = tmp_path / "frozen.json"
+    state.write_text(json.dumps({"targets": targets, "rebalance_date": "2026-01-01"}))
+    frame = _history(2, 0.001, periods=360)
+    monkeypatch.setattr("utils.market_data_provider.get_history_data",
+                        lambda s, p: frame if s == "600002" else frame.iloc[:0])
+    out = build_behavioral_factor_context([{"symbol":s} for s in targets], state_path=state)
+    assert out["600001"]["selected"] and out["600001"]["low_confidence"]
+    assert json.loads(state.read_text())["targets"] == targets
+
+
 def test_scheduled_targets_activate_at_session_open(monkeypatch, tmp_path):
     state = tmp_path / "behavioral_state.json"
     active = {symbol: _history(index, 0.0002, periods=360) for index, symbol in enumerate(("600000", "600001"))}

@@ -18,7 +18,7 @@ def test_weekly_cache_lists_only_selected_top_four(monkeypatch, tmp_path):
 
     monkeypatch.setattr(job, "load_config", lambda: {"holdings": stocks, "watchlist": []})
     monkeypatch.setattr(job, "AccountLedger", Ledger)
-    monkeypatch.setattr("utils.market_data_provider.get_history_data", lambda *_: SimpleNamespace(empty=False))
+    monkeypatch.setattr("utils.market_data_provider.get_history_data", lambda *_: SimpleNamespace(empty=False, index=["2026-10-30"]))
     monkeypatch.setattr(
         "core.ashare_behavioral_factor.assess_behavioral_universe",
         lambda _histories: {

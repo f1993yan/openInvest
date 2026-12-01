@@ -73,9 +73,9 @@ def run() -> str:
             except Exception as exc:
                 log.warning(f"A股行为因子历史数据缺失 {symbol}: {exc}")
 
-    if not histories:
-        log.warning("No historical data fetched successfully.")
-        return "No historical data fetched."
+    if set(histories) != set(symbols):
+        log.warning("Incomplete weekly price histories; retaining active and pending targets")
+        return "Weekly update deferred: incomplete history coverage."
 
     assessments = assess_behavioral_universe(histories)
     if not assessments:
@@ -96,24 +96,6 @@ def run() -> str:
     }
 
     score_updated_at = datetime.now(ZoneInfo("Asia/Shanghai")).isoformat(timespec="seconds")
-    try:
-        atomic_write_json(assessments_file, {
-            "date": score_updated_at,
-            "selection_scope": "factor_model_target_portfolio",
-            "candidate_count": len(assessments),
-            "selected_count": len(serializable),
-            "assessments": serializable
-        })
-        log.info(
-            "Saved %s selected assessments from %s candidates to %s",
-            len(serializable),
-            len(assessments),
-            assessments_file,
-        )
-    except Exception as exc:
-        log.error(f"Failed to save assessments file: {exc}")
-        return f"Failed to save output: {exc}"
-
     # Keep the previous target active until the next exchange session opens.
     try:
         latest_date = max(
@@ -132,5 +114,24 @@ def run() -> str:
         )
     except Exception as e:
         log.warning(f"Failed to schedule behavioral factor state: {e}")
+        return "Weekly update deferred: target schedule unavailable."
+
+    try:
+        atomic_write_json(assessments_file, {
+            "date": score_updated_at,
+            "selection_scope": "factor_model_target_portfolio",
+            "candidate_count": len(assessments),
+            "selected_count": len(serializable),
+            "assessments": serializable
+        })
+        log.info(
+            "Saved %s selected assessments from %s candidates to %s",
+            len(serializable),
+            len(assessments),
+            assessments_file,
+        )
+    except Exception as exc:
+        log.error(f"Failed to save assessments file: {exc}")
+        return f"Failed to save output: {exc}"
 
     return f"Selected {len(serializable)} of {len(assessments)} symbols."

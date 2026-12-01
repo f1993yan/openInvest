@@ -87,6 +87,34 @@ def _revision(factors: dict, session: str, mode: str) -> str:
     return hashlib.sha256(json.dumps([MODEL_KEY, list(week), mode, target], sort_keys=True).encode()).hexdigest()[:24]
 
 
+def _confirmed_membership(factors, selected):
+    """An incomplete score map alone is never proof that a holding left the target."""
+    revisions = {f.get("target_revision") for f in factors.values()}
+    return (bool(factors) and len(revisions) == 1 and bool(next(iter(revisions)))
+            and all(f.get("active_target_members") == sorted(selected) for f in factors.values()))
+
+
+class _RiskInputUnavailable(ValueError):
+    pass
+
+
+def _member_covariance(symbols, history_loader, completed):
+    with ThreadPoolExecutor(max_workers=min(4, len(symbols))) as pool:
+        try:
+            histories = dict(zip(symbols, pool.map(history_loader, symbols)))
+        except (TimeoutError, OSError) as exc:
+            raise _RiskInputUnavailable("portfolio_history_fetch_failed") from exc
+    if any(frame is None or frame.empty or str(frame.index[-1])[:10] < completed for frame in histories.values()):
+        raise _RiskInputUnavailable("stale_portfolio_history")
+    try:
+        return historical_covariance(histories, symbols, as_of=completed)
+    except ValueError as exc:
+        if str(exc) not in {"insufficient_covariance_history", "invalid_covariance_prices",
+                            "insufficient_aligned_covariance_history", "nonfinite_covariance"}:
+            raise
+        raise _RiskInputUnavailable(str(exc)) from exc
+
+
 def reconcile_plan(plan: dict, trades: list[dict], holdings: list[dict]) -> dict:
     """Consume fills by ledger id, never infer new buys from a cash increase."""
     cursor = int(plan.get("trade_cursor", 0))
@@ -135,15 +163,23 @@ def prepare_account_plan(
     with portalocker.Lock(str(path)+".lock", timeout=30):
         state = _read(path)
         previous = state["accounts"].get(account) or {}
-        if previous.get("revision") == revision:
-            plan = reconcile_plan(previous, trades, holdings)
-            state["accounts"][account] = plan
-            atomic_write_json(path, state)
-            return plan
         selected = {s for s, f in factors.items() if f.get("selected")}
+        trusted = _confirmed_membership(factors, selected)
+        if any("active_target_members" in f for f in factors.values()) and not trusted:
+            raise ValueError("inconsistent_target_membership")
+        resuming = previous.get("revision") == revision
+        if resuming:
+            previous = reconcile_plan(previous, trades, holdings)
+            if not previous.get("exit_only"):
+                state["accounts"][account] = previous
+                atomic_write_json(path, state)
+                return previous
+        risk_error = ""
         if (not factors or not any(not f.get("low_confidence", True) for f in factors.values())
                 or any(factors[s].get("low_confidence", True) for s in selected)):
-            raise ValueError("factor_unavailable_for_portfolio")
+            if not trusted:
+                raise ValueError("factor_unavailable_for_portfolio")
+            risk_error = "factor_unavailable_for_portfolio"
         if len(selected) > 4:
             raise ValueError("invalid_top4_membership")
         positions = {str(h["symbol"]).upper(): h for h in holdings}
@@ -176,25 +212,31 @@ def prepare_account_plan(
             history_loader = lambda s: get_history_data(s, "2y", as_of_date=cutoff, required_through=completed)
         import numpy as np
         covariance = np.zeros((len(symbols), len(symbols)))
-        if selected:
+        if selected and not risk_error:
             risk_symbols = sorted(selected)
-            with ThreadPoolExecutor(max_workers=min(4, len(risk_symbols))) as pool:
-                histories = dict(zip(risk_symbols, pool.map(history_loader, risk_symbols)))
-            for frame in histories.values():
-                if frame is None or frame.empty or str(frame.index[-1])[:10] < completed:
-                    raise ValueError("stale_portfolio_history")
-            # Outside members have w=0, so their covariance rows cannot affect
-            # the objective. Missing old-member history must not block an exit.
             indices = [symbols.index(s) for s in risk_symbols]
-            covariance[np.ix_(indices, indices)] = historical_covariance(histories, risk_symbols, as_of=completed)
-        result = optimize_transaction_cost_portfolio(symbols=symbols, current_weights=current,
-            selected=selected, expected_returns_pct={s: _number(f.get("expected_return_pct")) for s, f in factors.items()},
-            covariance=covariance, budget_fraction=budget, fixed_weight=1-budget, cash_reserve=reserve)
+            try:
+                covariance[np.ix_(indices, indices)] = _member_covariance(risk_symbols, history_loader, completed)
+            except _RiskInputUnavailable as exc:
+                if not trusted:
+                    raise
+                risk_error = str(exc)
+        if risk_error:
+            if not resuming or previous.get("solver", {}).get("input_error") != risk_error:
+                log.warning("A股组合只允许已确认出榜的持仓退出 (%s): %s", account, risk_error)
+            result = {"status": "exit_only", "input_error": risk_error,
+                      "weights": {s: current[s] if s in selected else 0 for s in symbols}}
+        else:
+            result = optimize_transaction_cost_portfolio(symbols=symbols, current_weights=current,
+                selected=selected, expected_returns_pct={s: _number(f.get("expected_return_pct")) for s, f in factors.items()},
+                covariance=covariance, budget_fraction=budget, fixed_weight=1-budget, cash_reserve=reserve)
         orders = {}
         for s in symbols:
             held = _number(positions.get(s, {}).get("units"))
             weight = result["weights"].get(s, 0)
             target = math.floor(total*weight/used_prices[s]/100)*100
+            if risk_error and s in selected:
+                target = held
             if s.startswith("688") and held <= 0 and target < 200:
                 target = 0
             remaining = target-held
@@ -202,14 +244,18 @@ def prepare_account_plan(
                 remaining = -math.floor(abs(remaining)/100)*100
             orders[s] = {"initial_units": held, "target_units": target, "remaining_units": remaining,
                          "target_weight_pct": weight*100, "selected": s in selected,
-                         "reason": "outside_top4_exit" if s not in selected else "cost_regularized_rebalance"}
+                         "reason": "outside_top4_exit" if s not in selected else
+                                   "risk_data_unavailable" if risk_error else "cost_regularized_rebalance"}
+            if resuming and s not in selected and s in previous.get("orders", {}):
+                # A partial fill or manual cancellation survives both a retry and recovery.
+                orders[s] = previous["orders"][s]
         plan = {"model": MODEL_KEY, "revision": revision, "account": account,
                 "created_at": moment.isoformat(timespec="seconds"), "data_as_of": completed,
                 "effective_at": f"{session}T09:30:00+08:00", "week": list(datetime.fromisoformat(session).isocalendar()[:2]),
                 "trading_mode": mode, "cash_reserve": reserve, "equity_at_creation": total,
                 "trade_cursor": max((int(t.get("id", 0)) for t in trades), default=0),
                 "observed_units": {s: _number(h.get("units")) for s, h in positions.items()},
-                "orders": orders, "solver": result}
+                "orders": orders, "solver": result, "exit_only": bool(risk_error)}
         state["model"] = MODEL_KEY
         state["accounts"][account] = plan
         atomic_write_json(path, state)
@@ -230,6 +276,8 @@ def plan_decision(
     held = next((_number(h.get("units")) for h in holdings if str(h.get("symbol")).upper() == symbol), 0)
     price = _number(price_info.get("price"))
     reason = "weekly_plan_complete" if remaining == 0 else str(order.get("reason", "waiting_for_plan"))
+    if plan.get("exit_only") and order.get("selected"):
+        reason = "risk_data_unavailable"
     units = abs(remaining)
     if remaining < 0:
         bought_today = sum(_number(t.get("units")) for t in trades if str(t.get("symbol")).upper() == symbol
