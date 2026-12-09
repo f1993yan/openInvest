@@ -87,7 +87,9 @@
 2. `core/committee.py:_capture_macro_context()` 用 `decision_date` 而非 `datetime.now()`
 3. `scripts/backtest_committee.py` 加 `--allow-lookahead` flag，默认拒绝 decision_date > 2024-06-30（DeepSeek 训练数据 cutoff，再之后的回测含 LLM 自身 lookahead bias）
 
-**测试**：`tests/test_backtest_no_lookahead.py`
+**国内宏观快照**：历史日期 D 的截止点是上海时间 D 日 00:00，不假定盘中决策能看到当日收盘。上证指数取行情库中 D 之前的指数收盘价；国债、即期汇率、北向资金取 D 之前程序实际采集的最近一份宏观观测，并附采集时间（不等同于行情交易日）。没有留档的字段返回空，不用现在的报价补过去，也不自动重写旧报告。历史读取不刷新行情、不读写实时五分钟缓存。手机可请求 `GET /api/stock/macro?as_of_date=YYYY-MM-DD`，不接受旧服务返回的实时数据；不传日期仍为实时。
+
+**测试**：`tests/test_backtest_no_lookahead.py`、`tests/test_macro_point_in_time.py`
 
 ---
 

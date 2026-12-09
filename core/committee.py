@@ -996,6 +996,9 @@ def _capture_macro_context(as_of_date: Optional[str] = None) -> Dict[str, Any]:
     try:
         from utils.market_data_provider import get_macro_snapshot
         snap = get_macro_snapshot(as_of_date=as_of_date)
+        if as_of_date is not None:
+            snapshot["macro_observed_at"] = snap.get("observed_at")
+            snapshot["sh_index_date"] = snap.get("sh_index_date")
         snapshot["sh_index"] = snap.get("sh_index")
         snapshot["sh_index_change_pct"] = snap.get("sh_index_change_pct")
         snapshot["usdcny"] = snap.get("usdcny")

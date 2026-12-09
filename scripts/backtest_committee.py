@@ -49,7 +49,7 @@ def _patch_tools_to_date(decision_date: str):
     blind 未来的核心机制：
     - get_history_data(period='1y') 不再用 yfinance 默认（拉到今天），改成 history(end=decision_date)
     - analyze_multi_timeframe 同样
-    - get_macro_snapshot 取 decision_date 当天的 close
+    - 国内宏观快照只取 decision_date 开始前已经可用的数据
     - query_dreaming_insights 跳过 decision_date 之后写入的 insight
     - get_recent_committee_verdicts 只看 decision_date 之前的决议
     """
@@ -88,11 +88,13 @@ def _patch_tools_to_date(decision_date: str):
 
     # === 2. analyze_multi_timeframe 内部用 get_history_data，已自动截断 ===
 
-    # === 3. get_macro_snapshot 内部用 get_history_data，已自动截断 ===
+    # === 3. Agent tools execute through the dispatch table (also in worker threads). ===
+    import agents.tools as tools
+    stack.enter_context(patch.dict(tools.TOOL_IMPL, {
+        "get_macro_snapshot": lambda: tools._impl_get_macro_snapshot(as_of_date=decision_date),
+    }))
 
     # === 4. query_dreaming_insights：filter insight 写入时间 ===
-    import agents.tools as tools
-
     real_dreaming = tools._impl_query_dreaming_insights
 
     def patched_dreaming(asset_symbol: str, top_k: int = 3):
