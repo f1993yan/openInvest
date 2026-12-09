@@ -15,11 +15,13 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
-import com.f1993yan.openInvest.network.NetworkClient
+import androidx.compose.ui.platform.LocalContext
+import com.f1993yan.openInvest.network.LocalEngineBridge
 import com.f1993yan.openInvest.network.SelectionStock
 
 @Composable
 fun SelectionStockDialog(stock: SelectionStock, onClose: () -> Unit, onWatchlistAdded: (String) -> Unit) {
+    val context = LocalContext.current
     var addingToWatchlist by remember { mutableStateOf(false) }
 
     Dialog(onDismissRequest = onClose) {
@@ -140,7 +142,12 @@ fun SelectionStockDialog(stock: SelectionStock, onClose: () -> Unit, onWatchlist
                     Button(
                         onClick = {
                             addingToWatchlist = true
-                            NetworkClient.addToWatchlist(stock.symbol, stock.name ?: stock.symbol, stock.sector ?: "") { res ->
+                            LocalEngineBridge.addToWatchlist(
+                                context = context,
+                                symbol = stock.symbol,
+                                name = stock.name ?: stock.symbol,
+                                sector = stock.sector ?: ""
+                            ) { res ->
                                 addingToWatchlist = false
                                 val msg = res.getOrDefault("已加入关注列表")
                                 onWatchlistAdded(msg)

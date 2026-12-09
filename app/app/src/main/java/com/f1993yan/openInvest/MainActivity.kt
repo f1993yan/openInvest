@@ -1,6 +1,5 @@
 package com.f1993yan.openInvest
 
-import android.content.Context
 import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -10,7 +9,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Scaffold
 import androidx.compose.ui.Modifier
-import com.f1993yan.openInvest.network.NetworkClient
+import com.f1993yan.openInvest.network.LocalEngineBridge
 import com.f1993yan.openInvest.ui.theme.OpenInvestTheme
 
 class MainActivity : ComponentActivity() {
@@ -23,32 +22,18 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        // Initialize DynamicIslandManager
         DynamicIslandManager.init(this)
-
-        // Process incoming trade execution intent from expanded floating window
         handleIntent(intent)
 
-        // Initialize Python
-        if (!com.chaquo.python.Python.isStarted()) {
-            com.chaquo.python.Python.start(com.chaquo.python.android.AndroidPlatform(this))
-        }
-
-        // Load saved server URL
-        val prefs = getSharedPreferences("open_invest_prefs", Context.MODE_PRIVATE)
-        val savedUrl = prefs.getString("server_url", "http://10.0.2.2:8765") ?: "http://10.0.2.2:8765"
-        NetworkClient.setBaseUrl(savedUrl)
+        // Start Chaquopy Python and initialize standalone local engine
+        LocalEngineBridge.ensureInitialized(this)
 
         enableEdgeToEdge()
         setContent {
             OpenInvestTheme {
                 Scaffold(modifier = Modifier.fillMaxSize()) { innerPadding ->
                     MainScreen(
-                        modifier = Modifier.padding(innerPadding),
-                        onSaveUrl = { newUrl ->
-                            prefs.edit().putString("server_url", newUrl).apply()
-                            NetworkClient.setBaseUrl(newUrl)
-                        }
+                        modifier = Modifier.padding(innerPadding)
                     )
                 }
             }

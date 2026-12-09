@@ -178,22 +178,14 @@ fun readLocalFile(context: Context, filename: String): String? {
 
 fun triggerRefreshService(context: Context) {
     val prefs = context.getSharedPreferences("open_invest_prefs", Context.MODE_PRIVATE)
-    val enabled = prefs.getBoolean("auto_refresh_enabled", false)
-    val intent = Intent(context, AutoRefreshService::class.java)
+    val enabled = prefs.getBoolean("auto_refresh_enabled", true)
+    val intent = Intent(context, AutoRefreshService::class.java).apply {
+        action = AutoRefreshService.ACTION_START_OR_SYNC
+    }
     if (enabled) {
-        val interval = prefs.getInt("auto_refresh_interval", 30)
-        val refreshNews = prefs.getBoolean("auto_refresh_news_enabled", true)
-        val refreshSelection = prefs.getBoolean("auto_refresh_selection_enabled", true)
-        val refreshPrices = prefs.getBoolean("auto_refresh_prices_enabled", true)
-
-        intent.putExtra("interval", interval)
-        intent.putExtra("refresh_news", refreshNews)
-        intent.putExtra("refresh_selection", refreshSelection)
-        intent.putExtra("refresh_prices", refreshPrices)
-
         try {
-            context.startService(intent)
-            Log.d("MainActivity", "Started AutoRefreshService with interval=$interval, news=$refreshNews, selection=$refreshSelection, prices=$refreshPrices")
+            ContextCompat.startForegroundService(context, intent)
+            Log.d("MainActivity", "Started AutoRefreshService (3m local price + 12:00/15:00 local selection)")
         } catch (e: Exception) {
             Log.e("MainActivity", "Failed to start AutoRefreshService", e)
         }

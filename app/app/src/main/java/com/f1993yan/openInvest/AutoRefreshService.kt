@@ -10,13 +10,34 @@ import android.os.Binder
 import android.os.Build
 import android.os.IBinder
 import android.util.Log
-import com.f1993yan.openInvest.network.*
+import com.f1993yan.openInvest.network.ConfirmedAlert
+import com.f1993yan.openInvest.network.DailySelectionResponse
+import com.f1993yan.openInvest.network.LocalEngineBridge
+import com.f1993yan.openInvest.network.SnapshotResponse
+import com.f1993yan.openInvest.network.WeekendNewsResponse
+import com.google.gson.Gson
 import kotlinx.coroutines.*
+import java.time.ZoneId
+import java.time.ZonedDateTime
+import java.time.format.DateTimeFormatter
 
 class AutoRefreshService : Service() {
     companion object {
         private const val TAG = "AutoRefreshService"
         private const val NOTIFICATION_ID = 19932026
+        private const val PREFS_NAME = "open_invest_prefs"
+        private const val KEY_LAST_SELECTION_SLOT = "last_selection_slot"
+
+        const val PRICE_REFRESH_INTERVAL_MS = 3 * 60 * 1000L // 3 minutes
+        const val SCHEDULE_CHECK_INTERVAL_MS = 30 * 1000L   // 30 seconds
+
+        const val ACTION_START_OR_SYNC = "com.f1993yan.openInvest.ACTION_START_OR_SYNC"
+        const val ACTION_REFRESH_PRICES_NOW = "com.f1993yan.openInvest.ACTION_REFRESH_PRICES_NOW"
+        const val ACTION_RUN_SELECTION_NOW = "com.f1993yan.openInvest.ACTION_RUN_SELECTION_NOW"
+
+        private val SHANGHAI_ZONE: ZoneId = ZoneId.of("Asia/Shanghai")
+        private val DATE_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd")
+        private val TIME_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm")
 
         var isRunning = false
             private set
@@ -28,7 +49,9 @@ class AutoRefreshService : Service() {
 
         fun registerListener(listener: RefreshListener) {
             synchronized(listeners) {
-                listeners.add(listener)
+                if (!listeners.contains(listener)) {
+                    listeners.add(listener)
+                }
             }
         }
 
@@ -50,7 +73,8 @@ class AutoRefreshService : Service() {
             }
         }
 
-        private fun notifyNewsUpdated(news: WeekendNewsResponse) {
+        @Suppress("unused")
+        fun notifyNewsUpdated(news: WeekendNewsResponse) {
             synchronized(listeners) {
                 listeners.forEach { it.onNewsUpdated(news) }
             }
@@ -60,7 +84,15 @@ class AutoRefreshService : Service() {
     private val binder = LocalBinder()
     private val serviceJob = SupervisorJob()
     private val serviceScope = CoroutineScope(Dispatchers.Main + serviceJob)
-    private var refreshJob: Job? = null
+    private val gson = Gson()
+    private var priceRefreshJob: Job? = null
+    private var selectionScheduleJob: Job? = null
+
+    @Volatile
+    private var isPriceRefreshing = false
+
+    @Volatile
+    private var isSelectionRunning = false
 
     inner class LocalBinder : Binder() {
         fun getService(): AutoRefreshService = this@AutoRefreshService
@@ -74,14 +106,18 @@ class AutoRefreshService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        Log.d(TAG, "Service onCreate")
+        Log.d(TAG, "Service onCreate - initializing pure local engine")
         isRunning = true
         instance = this
 
         DynamicIslandManager.init(this)
+        try {
+            LocalEngineBridge.ensureInitialized(this)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to initialize LocalEngineBridge in service", e)
+        }
 
-        // Start Foreground Service with standard notification
-        val notification = buildOngoingNotification()
+        val notification = buildOngoingNotification("本地服务已就绪 · 每3分钟更新价格 · 12:00/15:00选股")
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(
                 NOTIFICATION_ID,
@@ -93,16 +129,26 @@ class AutoRefreshService : Service() {
         }
 
         DynamicIslandManager.showMonitoring(this)
+        startPriceLoop()
+        startSelectionScheduleLoop()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        Log.d(TAG, "Service onStartCommand")
-        val interval = intent?.getIntExtra("interval", 30) ?: 30
-        val refreshNews = intent?.getBooleanExtra("refresh_news", true) ?: true
-        val refreshSelection = intent?.getBooleanExtra("refresh_selection", true) ?: true
-        val refreshPrices = intent?.getBooleanExtra("refresh_prices", true) ?: true
-        startRefreshing(interval, refreshNews, refreshSelection, refreshPrices)
-        return START_NOT_STICKY
+        val action = intent?.action ?: ACTION_START_OR_SYNC
+        Log.d(TAG, "Service onStartCommand action=$action")
+
+        if (priceRefreshJob == null || priceRefreshJob?.isActive != true) {
+            startPriceLoop()
+        }
+        if (selectionScheduleJob == null || selectionScheduleJob?.isActive != true) {
+            startSelectionScheduleLoop()
+        }
+
+        when (action) {
+            ACTION_REFRESH_PRICES_NOW -> executeLocalPriceRefresh()
+            ACTION_RUN_SELECTION_NOW -> executeLocalSelection(slotTag = null)
+        }
+        return START_STICKY
     }
 
     override fun onBind(intent: Intent?): IBinder {
@@ -112,30 +158,30 @@ class AutoRefreshService : Service() {
 
     override fun onDestroy() {
         super.onDestroy()
-        Log.d(TAG, "Service onDestroy - stopping refreshes")
-
+        Log.d(TAG, "Service onDestroy - stopping local schedulers")
         instance = null
         isRunning = false
-
+        priceRefreshJob?.cancel()
+        selectionScheduleJob?.cancel()
         DynamicIslandManager.hide()
-        stopForeground(true)
+        stopForeground(STOP_FOREGROUND_REMOVE)
         serviceJob.cancel()
     }
 
-    fun updateForegroundNotification(notification: Notification) {
+    fun updateForegroundNotification(statusText: String) {
         val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        manager.notify(NOTIFICATION_ID, notification)
+        manager.notify(NOTIFICATION_ID, buildOngoingNotification(statusText))
     }
 
-    private fun buildOngoingNotification(): Notification {
+    private fun buildOngoingNotification(contentText: String): Notification {
         val channelId = "miui_focus_island_channel"
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val channel = NotificationChannel(
                 channelId,
-                "OpenInvest Background service",
+                "OpenInvest 本地行情与选股服务",
                 NotificationManager.IMPORTANCE_LOW
             ).apply {
-                description = "Foreground channel for OpenInvest background service status"
+                description = "每3分钟本地刷新标的价格，每日12:00与15:00自动本地选股"
                 lockscreenVisibility = Notification.VISIBILITY_SECRET
             }
             val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -150,8 +196,8 @@ class AutoRefreshService : Service() {
         }
 
         builder.setSmallIcon(R.drawable.deepseek_whale)
-            .setContentTitle("OpenInvest 数据服务已激活")
-            .setContentText("后台智能选股策略与数据刷新进行中...")
+            .setContentTitle("OpenInvest 本地引擎运行中")
+            .setContentText(contentText)
             .setOngoing(true)
             .setCategory(Notification.CATEGORY_SERVICE)
             .setVisibility(Notification.VISIBILITY_SECRET)
@@ -159,52 +205,143 @@ class AutoRefreshService : Service() {
         return builder.build()
     }
 
-    private fun startRefreshing(
-        intervalSeconds: Int,
-        refreshNews: Boolean,
-        refreshSelection: Boolean,
-        refreshPrices: Boolean
-    ) {
-        refreshJob?.cancel()
-        if (intervalSeconds <= 0) {
-            Log.d(TAG, "Interval <= 0, skipping refresh loop")
+    private fun startPriceLoop() {
+        priceRefreshJob?.cancel()
+        priceRefreshJob = serviceScope.launch {
+            Log.d(TAG, "Starting 3-minute local price refresh loop")
+            // Run an initial refresh shortly after service starts, then every 3 minutes
+            delay(1500L)
+            while (isActive) {
+                executeLocalPriceRefresh()
+                delay(PRICE_REFRESH_INTERVAL_MS)
+            }
+        }
+    }
+
+    private fun startSelectionScheduleLoop() {
+        selectionScheduleJob?.cancel()
+        selectionScheduleJob = serviceScope.launch {
+            Log.d(TAG, "Starting daily 12:00 & 15:00 (Asia/Shanghai) local stock selection scheduler")
+            while (isActive) {
+                val now = ZonedDateTime.now(SHANGHAI_ZONE)
+                val slotTag = currentScheduledSlotTag(now)
+                if (slotTag != null) {
+                    val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                    val lastSlot = prefs.getString(KEY_LAST_SELECTION_SLOT, "")
+                    if (lastSlot != slotTag && !isSelectionRunning) {
+                        Log.i(TAG, "Scheduled stock selection triggered for slot $slotTag")
+                        executeLocalSelection(slotTag = slotTag)
+                    }
+                }
+                delay(SCHEDULE_CHECK_INTERVAL_MS)
+            }
+        }
+    }
+
+    /**
+     * Returns "YYYY-MM-DD_12" during [12:00, 12:15) or "YYYY-MM-DD_15" during [15:00, 15:15)
+     * in Asia/Shanghai timezone, otherwise null.
+     */
+    private fun currentScheduledSlotTag(now: ZonedDateTime): String? {
+        val hour = now.hour
+        val minute = now.minute
+        val dateStr = now.format(DATE_FMT)
+        return when {
+            hour == 12 && minute in 0..14 -> "${dateStr}_12"
+            hour == 15 && minute in 0..14 -> "${dateStr}_15"
+            else -> null
+        }
+    }
+
+    private fun executeLocalPriceRefresh() {
+        if (isPriceRefreshing) {
+            Log.d(TAG, "Local price refresh already in progress, skipping")
             return
         }
-
-        refreshJob = serviceScope.launch {
-            Log.d(TAG, "Starting refresh loop: interval=$intervalSeconds, news=$refreshNews, selection=$refreshSelection, prices=$refreshPrices")
-            while (isActive) {
-                delay(intervalSeconds * 1000L)
-                if (!isActive) break
-
-                Log.d(TAG, "Service executing background auto-refresh cycle...")
-
-                if (refreshPrices) {
-                    NetworkClient.fetchSnapshot { snapshotResult ->
-                        snapshotResult.getOrNull()?.let {
-                            Log.d(TAG, "Service background fetchSnapshot success")
-                            notifySnapshotUpdated(it)
-                        }
+        isPriceRefreshing = true
+        LocalEngineBridge.refreshPrices(this) { result ->
+            isPriceRefreshing = false
+            result.fold(
+                onSuccess = { refreshRes ->
+                    val snap = refreshRes.snapshot
+                    if (snap != null) {
+                        saveLocalFile(this, "resolved_snapshot.json", gson.toJson(snap))
+                        notifySnapshotUpdated(snap)
                     }
+                    val nowLabel = ZonedDateTime.now(SHANGHAI_ZONE).format(TIME_FMT)
+                    updateForegroundNotification("行情已更新 $nowLabel · 每3分钟刷新 · 12:00/15:00选股")
+                    handleConfirmedAlerts(refreshRes.confirmed_alerts.orEmpty())
+                    Log.d(TAG, "3-minute local price refresh completed at $nowLabel")
+                },
+                onFailure = { err ->
+                    Log.w(TAG, "Local price refresh failed: ${err.message}")
                 }
+            )
+        }
+    }
 
-                if (refreshSelection) {
-                    NetworkClient.fetchSelection { selectionResult ->
-                        selectionResult.getOrNull()?.let {
-                            Log.d(TAG, "Service background fetchSelection success")
-                            notifySelectionUpdated(it)
-                        }
+    private fun executeLocalSelection(slotTag: String?) {
+        if (isSelectionRunning) {
+            Log.d(TAG, "Local stock selection already running, skipping")
+            return
+        }
+        isSelectionRunning = true
+        updateForegroundNotification("正在本地执行智能选股...")
+        LocalEngineBridge.runDailySelection(this) { result ->
+            isSelectionRunning = false
+            result.fold(
+                onSuccess = { sel ->
+                    if (slotTag != null) {
+                        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                            .edit()
+                            .putString(KEY_LAST_SELECTION_SLOT, slotTag)
+                            .apply()
                     }
+                    saveLocalFile(this, "selection_cache.json", gson.toJson(sel))
+                    notifySelectionUpdated(sel)
+                    val count = sel.stocks?.size ?: 0
+                    val topName = sel.stocks?.firstOrNull()?.let { it.name ?: it.symbol } ?: ""
+                    val nowLabel = ZonedDateTime.now(SHANGHAI_ZONE).format(TIME_FMT)
+                    updateForegroundNotification("选股完成 $nowLabel (${count}只) · 每3分钟刷新价格")
+                    val summary = if (count > 0) "选出 $count 只候选标的，首选: $topName" else "本轮未筛选出高分候选标的"
+                    showNotification(this, "本地每日选股完成 ($nowLabel)", summary)
+                    Log.i(TAG, "Local daily selection completed: $summary")
+                },
+                onFailure = { err ->
+                    Log.e(TAG, "Local daily selection failed: ${err.message}", err)
+                    val nowLabel = ZonedDateTime.now(SHANGHAI_ZONE).format(TIME_FMT)
+                    updateForegroundNotification("行情监控中 ($nowLabel) · 每3分钟刷新 · 12:00/15:00选股")
                 }
+            )
+        }
+    }
 
-                if (refreshNews) {
-                    NetworkClient.fetchNews { newsResult ->
-                        newsResult.getOrNull()?.let {
-                            notifyNewsUpdated(it)
-                        }
-                    }
+    private fun handleConfirmedAlerts(alerts: List<ConfirmedAlert>) {
+        alerts.forEach { alert ->
+            val triggerDetails = alert.triggers?.joinToString(", ") { t ->
+                val kind = t.kind ?: ""
+                val level = t.level ?: 0.0
+                val label = when (kind) {
+                    "cost_stop_loss" -> "成本止损"
+                    "position_stop" -> "持仓纪律止损"
+                    "stop_loss" -> "技术止损"
+                    "take_profit" -> "估算止盈"
+                    "take_profit_1" -> "第一止盈"
+                    "take_profit_2" -> "第二止盈"
+                    "trim" -> "减仓"
+                    "buy_pullback" -> "回调买入"
+                    "buy_breakout" -> "突破买入"
+                    "reentry" -> "重新入场"
+                    else -> kind
                 }
-            }
+                "$label@$level"
+            }.orEmpty()
+            val sideText = alert.matched_sides?.joinToString("/")?.uppercase().orEmpty()
+            showNotification(
+                this,
+                "交易信号触发: ${alert.name} (${alert.symbol})",
+                "当前价 ${alert.current_price} 触发 $sideText: $triggerDetails"
+            )
         }
     }
 }

@@ -23,12 +23,9 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.f1993yan.openInvest.network.*
-import com.google.gson.Gson
-import com.google.gson.reflect.TypeToken
-import okhttp3.*
-import java.io.IOException
 
 @Composable
+@Suppress("UNUSED_PARAMETER")
 fun CommitteeAnalysisDialog(
     symbol: String,
     row: HoldingRow,
@@ -42,16 +39,11 @@ fun CommitteeAnalysisDialog(
     holdingsJson: String
 ) {
     val context = LocalContext.current
-    val prefs = remember { context.getSharedPreferences("open_invest_prefs", Context.MODE_PRIVATE) }
-    val committeeAnalysisEnabled = remember { prefs.getBoolean("committee_analysis_enabled", true) }
 
-    var statusLog by remember(symbol) { mutableStateOf("正在获取最新价格并运行委员会分析...") }
+    var statusLog by remember(symbol) { mutableStateOf("正在本地获取最新行情并计算分析...") }
     var taskStatus by remember(symbol) { mutableStateOf<CommitteeStatusResponse?>(null) }
-    var streamCall by remember(symbol) { mutableStateOf<Call?>(null) }
     var isResolving by remember(symbol) { mutableStateOf(row._is_resolving) }
-
     var resolvedRow by remember(symbol) { mutableStateOf<HoldingRow?>(if (row._is_resolving) null else row) }
-
     var addingWatchlist by remember(symbol) { mutableStateOf(false) }
 
     // Execute Trade Dialogue State
@@ -60,11 +52,11 @@ fun CommitteeAnalysisDialog(
     var tradeVerdict by remember(symbol) { mutableStateOf("") }
 
     val startCommitteeTask: (String) -> Unit = { targetSymbol ->
-        statusLog = "正在运行本地投资委员会辩论 (可能需要 1~2 分钟)..."
+        statusLog = "正在本地运行行情拉取与策略分析..."
         taskStatus = CommitteeStatusResponse(
             task_id = "local_task_${System.currentTimeMillis()}",
             status = "running",
-            phase = "local_debate",
+            phase = "local_analysis",
             started_at = "",
             ended_at = null,
             error = null,
@@ -74,47 +66,42 @@ fun CommitteeAnalysisDialog(
             symbols = listOf(targetSymbol),
             debate_summary = null,
             final_verdicts = null,
-            events = listOf(mapOf("message" to "启动本地 4 角色投资委员会辩论...")),
+            events = listOf(mapOf("message" to "正在本地获取K线、基本面、行为因子与优化器计算...")),
             result = null
         )
 
         val targetRow = resolvedRow ?: row
-
-        LocalCommitteeRunner.runCommitteeLocally(
+        LocalEngineBridge.runSingleAnalysis(
             context = context,
             symbol = targetSymbol,
             name = targetRow.name,
             market = targetRow.market,
             sector = targetRow.sector ?: "",
-            industry = targetRow.industry ?: "",
-            positionPct = targetRow.position_pct,
-            targetPositionPct = targetRow.target_position_pct,
-            cost = targetRow.cost,
-            currentPrice = if (targetRow.price.current > 0.0) targetRow.price.current else null,
-            totalAssets = totalAssets,
-            cash = cash,
-            holdingsJson = holdingsJson,
-            newsBrief = "",
-            minLotSize = targetRow.min_lot_size,
-            tPlus1 = targetRow.market == "a",
-            availableCash = cash,
-            t2PendingCash = t2PendingCash,
-            optimizerReviewEnabled = true,
-            maxDebateRounds = 4,
-            changePct = targetRow.price.change_pct,
-            ma20 = targetRow.technical?.ma20,
-            ma120 = targetRow.technical?.ma120,
-            atrPct = targetRow.technical?.atr_pct
+            industry = targetRow.industry ?: ""
         ) { runResult ->
             runResult.fold(
                 onSuccess = { done ->
                     taskStatus = done
-                    val finalVerdict = (done.result?.get("by_asset") as? Map<*, *>)
-                        ?.get(targetSymbol)?.let { it as? Map<*, *> }
-                        ?.get("verdict") as? String ?: "HOLD"
+                    val byAsset = done.result?.get("by_asset") as? Map<*, *>
+                    val assetMap = (byAsset?.get(done.symbols?.firstOrNull() ?: targetSymbol) ?: byAsset?.values?.firstOrNull()) as? Map<*, *>
+                    val priceInfo = assetMap?.get("price_info") as? Map<*, *>
+                    val livePrice = (priceInfo?.get("price") as? Number)?.toDouble()
+                    val prevClose = (priceInfo?.get("prev_close") as? Number)?.toDouble()
+                    val changePct = (priceInfo?.get("change_pct") as? Number)?.toDouble()
+                    if (livePrice != null && livePrice > 0.0) {
+                        val baseRow = resolvedRow ?: targetRow
+                        resolvedRow = baseRow.copy(
+                            price = baseRow.price.copy(
+                                current = livePrice,
+                                prev_close = prevClose ?: baseRow.price.prev_close,
+                                change_pct = changePct ?: baseRow.price.change_pct
+                            )
+                        )
+                    }
+                    val finalVerdict = assetMap?.get("verdict") as? String ?: "HOLD"
                     showNotification(
                         context,
-                        "本地委员会分析完成: $targetSymbol",
+                        "本地分析完成: ${targetRow.name.ifBlank { targetSymbol }}",
                         "决策建议: $finalVerdict"
                     )
                 },
@@ -133,63 +120,7 @@ fun CommitteeAnalysisDialog(
                         symbols = listOf(targetSymbol),
                         debate_summary = null,
                         final_verdicts = null,
-                        events = listOf(mapOf("message" to "本地委员会分析失败: ${err.message}")),
-                        result = null
-                    )
-                }
-            )
-        }
-    }
-
-    val startDataOnlyTask: (String) -> Unit = { targetSymbol ->
-        statusLog = "正在获取最新行情并计算指标..."
-        NetworkClient.fetchRegime(targetSymbol) { res ->
-            res.fold(
-                onSuccess = { regimeMap ->
-                    val brief = regimeMap["brief"] as? String ?: "获取数据成功，无详细指标报告"
-                    val inputs = regimeMap["inputs"] as? Map<*, *>
-                    val currentPrice = (inputs?.get("current_price") as? Double) ?: 0.0
-
-                    // Update resolvedRow price
-                    val curRow = resolvedRow ?: row
-                    resolvedRow = curRow.copy(
-                        price = curRow.price.copy(current = currentPrice)
-                    )
-
-                    // Build dummy completed task status
-                    taskStatus = CommitteeStatusResponse(
-                        task_id = "data_only",
-                        status = "done",
-                        phase = "done",
-                        started_at = "",
-                        ended_at = null,
-                        error = null,
-                        progress = 1.0,
-                        output = null,
-                        verdict = null,
-                        symbols = listOf(targetSymbol),
-                        debate_summary = null,
-                        final_verdicts = null,
-                        events = listOf(mapOf("message" to brief)),
-                        result = null
-                    )
-                },
-                onFailure = { err ->
-                    statusLog = "获取标的数据失败: ${err.message}"
-                    taskStatus = CommitteeStatusResponse(
-                        task_id = "data_only",
-                        status = "error",
-                        phase = "error",
-                        started_at = "",
-                        ended_at = null,
-                        error = err.message,
-                        progress = 0.0,
-                        output = null,
-                        verdict = null,
-                        symbols = listOf(targetSymbol),
-                        debate_summary = null,
-                        final_verdicts = null,
-                        events = listOf(mapOf("message" to "获取行情及纯数据计算失败: ${err.message}")),
+                        events = listOf(mapOf("message" to "本地分析失败: ${err.message}")),
                         result = null
                     )
                 }
@@ -199,82 +130,43 @@ fun CommitteeAnalysisDialog(
 
     LaunchedEffect(symbol) {
         if (isResolving) {
-            statusLog = "正在联网检索标的 '${row.name}' 的行情数据..."
-            // Perform symbol search query
-            NetworkClient.setBaseUrl(NetworkClient.getBaseUrl())
-            val request = Request.Builder()
-                .url("${NetworkClient.getBaseUrl()}/api/symbols/search?q=${row.name}&limit=1")
-                .build()
-
-            OkHttpClient().newCall(request).enqueue(object : Callback {
-                override fun onFailure(call: Call, e: IOException) {
-                    android.os.Handler(android.os.Looper.getMainLooper()).post {
-                        statusLog = "检索失败: ${e.message}"
-                    }
-                }
-
-                override fun onResponse(call: Call, response: Response) {
-                    val body = response.body?.string() ?: ""
-                    response.close()
-                    try {
-                        val gson = Gson()
-                        val map = gson.fromJson<Map<String, Any>>(body, object : TypeToken<Map<String, Any>>() {}.type)
-                        val results = map["results"] as? List<*>
-                        if (!results.isNullOrEmpty()) {
-                            val first = gson.fromJson(gson.toJson(results[0]), Map::class.java)
-                            val resolvedCode = first["symbol"] as String
-                            val resolvedName = first["shortname"] as? String ?: resolvedCode
-
-                            android.os.Handler(android.os.Looper.getMainLooper()).post {
-                                val dummy = HoldingRow(
-                                    symbol = resolvedCode,
-                                    name = resolvedName,
-                                    market = if (resolvedCode.length == 5) "hk" else "a",
-                                    state = "watch",
-                                    price = HoldingRowPrice(0.0, 0.0, 0.0),
-                                    operation = Operation(verdict = "HOLD")
-                                )
-                                isResolving = false
-                                resolvedRow = dummy
-                                if (committeeAnalysisEnabled) {
-                                    statusLog = "已找到标的: $resolvedName ($resolvedCode)，正在运行委员会分析..."
-                                    startCommitteeTask(resolvedCode)
-                                } else {
-                                    statusLog = "已找到标的: $resolvedName ($resolvedCode)，正在更新行情数据..."
-                                    startDataOnlyTask(resolvedCode)
-                                }
-                            }
+            statusLog = "正在本地检索标的 '${row.name}'..."
+            LocalEngineBridge.searchSymbol(context, row.name) { searchRes ->
+                searchRes.fold(
+                    onSuccess = { items ->
+                        val first = items.firstOrNull()
+                        if (first != null && first.symbol.isNotBlank()) {
+                            val resolvedCode = first.symbol
+                            val resolvedName = first.shortname?.ifBlank { resolvedCode } ?: resolvedCode
+                            val dummy = HoldingRow(
+                                symbol = resolvedCode,
+                                name = resolvedName,
+                                market = first.market.ifBlank { if (resolvedCode.length == 5) "hk" else "a" },
+                                state = "watch",
+                                price = HoldingRowPrice(0.0, 0.0, 0.0),
+                                operation = Operation(verdict = "HOLD")
+                            )
+                            isResolving = false
+                            resolvedRow = dummy
+                            statusLog = "已找到标的: $resolvedName ($resolvedCode)，正在本地运行分析..."
+                            startCommitteeTask(resolvedCode)
                         } else {
-                            android.os.Handler(android.os.Looper.getMainLooper()).post {
-                                statusLog = "未找到标的: ${row.name}"
-                            }
+                            statusLog = "未找到标的: ${row.name}"
                         }
-                    } catch (e: Exception) {
-                        android.os.Handler(android.os.Looper.getMainLooper()).post {
-                            statusLog = "检索出错: ${e.message}"
-                        }
+                    },
+                    onFailure = { err ->
+                        statusLog = "检索出错: ${err.message}"
                     }
-                }
-            })
-        } else {
-            if (committeeAnalysisEnabled) {
-                startCommitteeTask(symbol)
-            } else {
-                startDataOnlyTask(symbol)
+                )
             }
-        }
-    }
-
-    DisposableEffect(Unit) {
-        onDispose {
-            streamCall?.cancel()
+        } else {
+            startCommitteeTask(symbol)
         }
     }
 
     val isDebatingDone = taskStatus?.status == "done"
     val isDebatingError = taskStatus?.status == "error"
 
-    // Construct debateLog from events list or output when done
     val debateLog = remember(taskStatus, statusLog) {
         val status = taskStatus
         if (status != null) {
@@ -293,11 +185,10 @@ fun CommitteeAnalysisDialog(
         }
     }
 
-    // Resolve detailed verdicts for target symbol from status result
     val symbolDetails = remember(taskStatus, resolvedRow) {
         val resRow = resolvedRow ?: row
         val byAsset = taskStatus?.result?.get("by_asset") as? Map<*, *>
-        byAsset?.get(resRow.symbol) as? Map<*, *>
+        byAsset?.get(resRow.symbol) as? Map<*, *> ?: byAsset?.values?.firstOrNull() as? Map<*, *>
     }
 
     Dialog(
@@ -331,7 +222,7 @@ fun CommitteeAnalysisDialog(
                             color = Color(0xFF18202B)
                         )
                         Text(
-                            text = if (isResolving) "联网查询中..." else if (isDebatingDone) "分析已完成" else "流式委员会分析中...",
+                            text = if (isResolving) "本地检索中..." else if (isDebatingDone) "本地分析已完成" else "本地量化/策略计算中...",
                             fontSize = 11.sp,
                             color = if (isDebatingDone) Color(0xFF067647) else Color(0xFF2F80ED),
                             fontWeight = FontWeight.SemiBold
@@ -339,15 +230,20 @@ fun CommitteeAnalysisDialog(
                     }
 
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        // Watchlist Button
                         if (!isResolving && !inWatchlist) {
                             TextButton(
                                 onClick = {
                                     addingWatchlist = true
                                     val r = resolvedRow ?: row
-                                    NetworkClient.addToWatchlist(r.symbol, r.name, r.sector ?: "") { res ->
+                                    LocalEngineBridge.addToWatchlist(
+                                        context = context,
+                                        symbol = r.symbol,
+                                        name = r.name,
+                                        sector = r.sector ?: "",
+                                        market = r.market
+                                    ) { res ->
                                         addingWatchlist = false
-                                        onWatchlistAdded(res.getOrDefault("已关注"))
+                                        onWatchlistAdded(res.getOrDefault("已加入关注列表"))
                                     }
                                 },
                                 enabled = !addingWatchlist
@@ -371,7 +267,6 @@ fun CommitteeAnalysisDialog(
                     )
                 }
 
-                // Body content (Scrollable container to prevent overflow on smaller screens)
                 Column(
                     modifier = Modifier
                         .weight(1f)
@@ -432,7 +327,6 @@ fun CommitteeAnalysisDialog(
                                 HorizontalDivider(color = Color(0xFFEEF2F6))
                                 Spacer(modifier = Modifier.height(12.dp))
 
-                                // Quick Actions (Always Available!)
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -484,7 +378,6 @@ fun CommitteeAnalysisDialog(
                                 )
                                 Spacer(modifier = Modifier.height(8.dp))
 
-                                // Grid values
                                 Row(modifier = Modifier.fillMaxWidth()) {
                                     Column(modifier = Modifier.weight(1f)) {
                                         Text("当前持仓", fontSize = 10.sp, color = Color(0xFF667085))
@@ -508,7 +401,8 @@ fun CommitteeAnalysisDialog(
                                 Row(modifier = Modifier.fillMaxWidth()) {
                                     Column(modifier = Modifier.weight(1f)) {
                                         Text("建议分配资金", fontSize = 10.sp, color = Color(0xFF667085))
-                                        val suggestedAlloc = symbolDetails?.get("suggested_alloc_cny") as? Double ?: resRow.operation?.suggested_alloc_cny ?: 0.0
+                                        val suggestedAlloc = (symbolDetails?.get("suggested_alloc_cny") as? Number)?.toDouble()
+                                            ?: resRow.operation?.suggested_alloc_cny ?: 0.0
                                         Text("¥${String.format("%.0f", suggestedAlloc)}", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFF067647))
                                     }
                                     Column(modifier = Modifier.weight(1f)) {
@@ -707,7 +601,7 @@ fun CommitteeAnalysisDialog(
                     } else if (debateLog.isNotEmpty()) {
                         Spacer(modifier = Modifier.height(12.dp))
                         Text(
-                            text = "流式分析与进度过程",
+                            text = "分析计算进度",
                             fontSize = 13.sp,
                             fontWeight = FontWeight.Bold,
                             color = Color(0xFF18202B),
@@ -737,11 +631,8 @@ fun CommitteeAnalysisDialog(
     if (showTradeDialog && resolvedRow != null) {
         val resRow = resolvedRow!!
         val finalVerdict = tradeVerdict.ifEmpty { (symbolDetails?.get("verdict") as? String ?: resRow.operation?.verdict ?: "HOLD").uppercase() }
-        val suggestedAlloc = if (committeeAnalysisEnabled) {
-            symbolDetails?.get("suggested_alloc_cny") as? Double ?: resRow.operation?.suggested_alloc_cny ?: 0.0
-        } else {
-            0.0
-        }
+        val suggestedAlloc = (symbolDetails?.get("suggested_alloc_cny") as? Number)?.toDouble()
+            ?: resRow.operation?.suggested_alloc_cny ?: 0.0
 
         TradeExecutionDialog(
             row = resRow,
@@ -781,7 +672,7 @@ fun FormattedReportCard(reportText: String) {
     ) {
         Column(modifier = Modifier.padding(16.dp)) {
             Text(
-                text = "📋 投资委员会决策报告",
+                text = "📋 本地策略与委员会决策报告",
                 fontSize = 14.sp,
                 fontWeight = FontWeight.Bold,
                 color = Color(0xFF1B4E7A)
@@ -796,7 +687,6 @@ fun FormattedReportCard(reportText: String) {
                 val trimmed = line.trim()
                 if (trimmed.isEmpty()) continue
 
-                // Skip the duplicate stock title and its decoration line at the top
                 if (!skippedHeader && (trimmed.contains("(") || trimmed.contains(")") || trimmed.contains("=="))) {
                     if (trimmed.startsWith("==")) {
                         skippedHeader = true
@@ -804,7 +694,6 @@ fun FormattedReportCard(reportText: String) {
                     continue
                 }
 
-                // Filter out debug logs, internal config parameters, and optimizer raw traces
                 if (trimmed.startsWith("==") || trimmed.startsWith("--") || trimmed.startsWith("——") || trimmed.startsWith("—")) continue
                 if (trimmed.contains("[") && trimmed.contains("]")) continue
                 if (trimmed.startsWith("###")) continue
@@ -817,14 +706,12 @@ fun FormattedReportCard(reportText: String) {
                 if (trimmed.contains("optimizer_review")) continue
                 if (trimmed.startsWith("lots=") || trimmed.startsWith("side=") || trimmed.startsWith("reason=") || trimmed.startsWith("black_litterman")) continue
 
-                // Track if we are under the "需要小心" warning section to color items red
                 if (trimmed.contains("需要小心")) {
                     underNeedCare = true
                 } else if (trimmed.startsWith("你最该先看") || trimmed.startsWith("为什么这么判断") || trimmed.startsWith("下一步")) {
                     underNeedCare = false
                 }
 
-                // Determine styling category
                 val isHeader = trimmed.startsWith("你最该先看") || trimmed.startsWith("为什么这么判断") || trimmed.startsWith("下一步") || trimmed.contains("需要小心")
                 val isVerdictLine = trimmed.startsWith("结论") || trimmed.contains("决策结论")
                 val isGreen = isVerdictLine || trimmed.contains("理想买点") || trimmed.contains("技术面") || trimmed.contains("右侧趋势闸门")
@@ -834,10 +721,10 @@ fun FormattedReportCard(reportText: String) {
                 val textColor = when {
                     isHeader && trimmed.contains("需要小心") -> Color(0xFFC62828)
                     isHeader -> Color(0xFF18202B)
-                    isRed -> Color(0xFFC62828) // Deep Crimson Red
-                    isGreen -> Color(0xFF2E7D32) // Forest Green
-                    isGray -> Color(0xFF757575) // Cool Gray
-                    else -> Color(0xFF2E2E2E) // Soft Black
+                    isRed -> Color(0xFFC62828)
+                    isGreen -> Color(0xFF2E7D32)
+                    isGray -> Color(0xFF757575)
+                    else -> Color(0xFF2E2E2E)
                 }
 
                 val fontWeight = if (isHeader || isVerdictLine) FontWeight.Bold else FontWeight.Normal
