@@ -1,0 +1,2037 @@
+"""Standalone local Android engine for OpenInvest (Chaquopy).
+
+Runs 100% locally on the phone with zero server connections:
+- Live quotes via Tencent/Sina direct HTTP (utils.market_data_provider)
+- Historical OHLCV via Eastmoney/Tencent direct HTTP + SQLite cache (utils.akshare_data)
+- Fundamentals via Eastmoney direct HTTP fallback + local JSON cache
+- Full desktop-synced quantitative algorithms:
+  * A-share behavioral factor (cross-sectional)
+  * HK spatio-temporal momentum factor (cross-sectional)
+  * A-share transaction-cost regularized portfolio optimizer (with pure-NumPy fallback)
+  * Entry/exit points, right-side trend gate, buy signal miner, decision synthesis
+  * Repeated-trade & limit-up guards, optimal actionable alert selection
+  * Daily A-share stock selection (domestic news + Eastmoney sector fund flows + OHLCV + fundamentals)
+- Local SQLite AccountLedger + market_monitor_config.json persistence
+"""
+from __future__ import annotations
+
+import json
+import logging
+import math
+import os
+import sys
+import types
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, time as dt_time, timedelta
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+from urllib.parse import quote
+from zoneinfo import ZoneInfo
+
+import numpy as np
+import pandas as pd
+import requests
+
+log = logging.getLogger("openinvest.phone_engine")
+
+_DATA_DIR: Optional[Path] = None
+_INITIALIZED = False
+_SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
+
+
+def _ensure_project_root_on_path() -> None:
+    here = Path(__file__).resolve()
+    # Inside Chaquopy: .../python/phone_engine.py -> parent is python root.
+    # During local desktop simulation: .../app/openinvest-core/src/main/python_android/phone_engine.py
+    candidates = [here.parent]
+    if (here.parents[4] / "core").exists():
+        candidates.append(here.parents[4])
+    for candidate in candidates:
+        s = str(candidate)
+        if s not in sys.path:
+            sys.path.insert(0, s)
+
+
+def _install_exchange_calendars_shim() -> None:
+    """Provide a pure-Python weekday calendar when exchange_calendars is absent on Android."""
+    try:
+        import exchange_calendars  # noqa: F401
+        return
+    except ImportError:
+        pass
+
+    class _WeekdayCalendar:
+        def __init__(self, code: str) -> None:
+            self.name = code
+
+        @staticmethod
+        def _to_ts(value: Any) -> pd.Timestamp:
+            ts = pd.Timestamp(value)
+            if ts.tzinfo is not None:
+                ts = ts.tz_localize(None)
+            return ts.normalize()
+
+        def is_session(self, day: Any) -> bool:
+            return self._to_ts(day).weekday() < 5
+
+        def previous_session(self, session: Any) -> pd.Timestamp:
+            ts = self._to_ts(session) - pd.Timedelta(days=1)
+            while ts.weekday() >= 5:
+                ts -= pd.Timedelta(days=1)
+            return ts
+
+        def next_session(self, session: Any) -> pd.Timestamp:
+            ts = self._to_ts(session) + pd.Timedelta(days=1)
+            while ts.weekday() >= 5:
+                ts += pd.Timedelta(days=1)
+            return ts
+
+        def date_to_session(self, day: Any, direction: str = "previous") -> pd.Timestamp:
+            ts = self._to_ts(day)
+            if ts.weekday() < 5:
+                return ts
+            step = -1 if direction == "previous" else 1
+            while ts.weekday() >= 5:
+                ts += pd.Timedelta(days=step)
+            return ts
+
+    mod = types.ModuleType("exchange_calendars")
+    mod.get_calendar = lambda code: _WeekdayCalendar(str(code))  # type: ignore[attr-defined]
+    sys.modules["exchange_calendars"] = mod
+
+
+def _install_portfolio_solver_fallback() -> None:
+    """Provide a pure-NumPy projected proximal-gradient solver if cvxpy is unavailable on Android."""
+    try:
+        import cvxpy  # noqa: F401
+        return
+    except ImportError:
+        pass
+
+    import core.transaction_cost_portfolio as tcp
+
+    def _numpy_optimize_portfolio(
+        *,
+        symbols: list[str],
+        current_weights: dict[str, float],
+        selected: set[str],
+        expected_returns_pct: dict[str, float],
+        covariance: np.ndarray,
+        budget_fraction: float = 1.0,
+        fixed_weight: float = 0.0,
+        cash_reserve: float = 0.05,
+        parameters: tcp.AllocationParameters = tcp.PARAMETERS,
+    ) -> dict[str, Any]:
+        n = len(symbols)
+        if not n or budget_fraction <= 0:
+            return {
+                "model": tcp.MODEL_KEY,
+                "weights": {s: 0.0 for s in symbols},
+                "status": "cash",
+                "parameters": tcp.asdict(parameters),
+            }
+
+        current = np.array([float(current_weights.get(s, 0.0)) for s in symbols], dtype=float)
+        upper = np.array([parameters.max_name_weight if s in selected else 0.0 for s in symbols], dtype=float)
+        mu = np.array(
+            [
+                np.clip(float(expected_returns_pct.get(s, 0.0)), -15.0, 15.0)
+                / 100.0
+                * parameters.horizon_sessions
+                / parameters.alpha_horizon_sessions
+                for s in symbols
+            ],
+            dtype=float,
+        )
+        cov = np.asarray(covariance, dtype=float)
+        cov = 0.5 * (cov + cov.T)
+
+        cost_rate = parameters.fee_rate + parameters.slippage_rate
+        exit_cost = cost_rate * float(current.sum())
+        attainable_cash = max(0.0, (budget_fraction - exit_cost) / max(1.0 - exit_cost, 1e-12))
+        floor = min(max(cash_reserve, 0.0), attainable_cash)
+        max_sum = max(0.0, min(budget_fraction - floor, parameters.max_gross_weight - fixed_weight))
+
+        def _project_box_sum(v: np.ndarray, lo: np.ndarray, hi: np.ndarray, cap: float) -> np.ndarray:
+            x = np.clip(v, lo, hi)
+            if x.sum() <= cap + 1e-12:
+                return x
+            # Bisection for Lagrange multiplier lambda >= 0: sum(clip(v - lam, lo, hi)) == cap
+            lo_lam = 0.0
+            hi_lam = float(np.max(v - lo)) + 1.0
+            for _ in range(60):
+                mid = 0.5 * (lo_lam + hi_lam)
+                s = float(np.clip(v - mid, lo, hi).sum())
+                if s > cap:
+                    lo_lam = mid
+                else:
+                    hi_lam = mid
+            return np.clip(v - hi_lam, lo, hi)
+
+        # Smooth Lipschitz constant of (risk_aversion/2) w^T Cov w + (l2_turnover/2) ||w-current||^2
+        eig_max = float(np.max(np.linalg.eigvalsh(cov))) if n > 0 else 0.0
+        L = max(1e-4, parameters.risk_aversion * max(0.0, eig_max) + parameters.l2_turnover)
+        step = 1.0 / L
+
+        w = _project_box_sum(current.copy(), np.zeros(n), upper, max_sum)
+        lo_vec = np.zeros(n)
+
+        for _ in range(300):
+            # Gradient of smooth part to MAXIMIZE: mu - risk_aversion * Cov @ w - l2_turnover * (w - current)
+            grad = mu - parameters.risk_aversion * (cov @ w) - parameters.l2_turnover * (w - current)
+            z = w + step * grad
+            # Proximal step for -cost_rate * ||w - current||_1 (soft-thresholding around current)
+            diff = z - current
+            thresh = step * cost_rate
+            w_prox = current + np.sign(diff) * np.maximum(np.abs(diff) - thresh, 0.0)
+            # Enforce exact cost-adjusted gross cap iteratively (2 fixed-point passes)
+            est_cost = cost_rate * float(np.sum(np.abs(w_prox - current)))
+            eff_cap = max(
+                0.0,
+                min(
+                    budget_fraction - est_cost - floor * (1.0 - est_cost),
+                    (parameters.max_gross_weight - fixed_weight) * (1.0 - est_cost),
+                ),
+            )
+            eff_hi = upper * max(0.0, 1.0 - est_cost)
+            w_next = _project_box_sum(w_prox, lo_vec, eff_hi, eff_cap)
+            if np.max(np.abs(w_next - w)) < 1e-8:
+                w = w_next
+                break
+            w = w_next
+
+        w = np.clip(w, 0.0, upper)
+        w[upper == 0] = 0.0
+        est_cost = cost_rate * float(np.sum(np.abs(w - current)))
+        cash_w = max(0.0, budget_fraction - est_cost - float(w.sum()))
+        obj = float(
+            mu @ w
+            - 0.5 * parameters.risk_aversion * float(w @ cov @ w)
+            - est_cost
+            - 0.5 * parameters.l2_turnover * float(np.sum((w - current) ** 2))
+        )
+        return {
+            "model": tcp.MODEL_KEY,
+            "weights": dict(zip(symbols, w.tolist())),
+            "cash_weight": float(cash_w),
+            "estimated_cost_weight": float(est_cost),
+            "cash_reserve_weight_floor": float(floor),
+            "objective": obj,
+            "status": "optimal_numpy",
+            "max_constraint_violation": 0.0,
+            "parameters": tcp.asdict(parameters),
+        }
+
+    tcp.optimize_transaction_cost_portfolio = _numpy_optimize_portfolio  # type: ignore[assignment]
+
+
+def _fetch_eastmoney_fundamentals_direct(symbol: str, market: str = "a") -> Dict[str, Any]:
+    """Direct Eastmoney HTTP fallback for fundamentals without akshare."""
+    sym = str(symbol or "").strip().upper()
+    market_norm = (market or "a").lower()
+    is_hk = market_norm in {"hk", "h", "hongkong", "hong_kong"} or (sym.isdigit() and len(sym) == 5)
+
+    if is_hk:
+        secid = f"116.{sym.zfill(5)}"
+    else:
+        digits = "".join(ch for ch in sym if ch.isdigit())
+        if len(digits) == 6:
+            secid = f"{'1' if digits.startswith('6') else '0'}.{digits}"
+        else:
+            secid = f"0.{sym}"
+
+    metrics: Dict[str, float] = {}
+    sources: Dict[str, str] = {}
+    warnings: List[str] = []
+
+    try:
+        resp = requests.get(
+            "https://push2.eastmoney.com/api/qt/stock/get",
+            params={
+                "secid": secid,
+                "fltt": 2,
+                "fields": "f57,f58,f162,f167,f116,f117,f173,f184,f185,f186,f187,f188",
+            },
+            headers={"User-Agent": "Mozilla/5.0", "Referer": "https://quote.eastmoney.com/"},
+            timeout=10,
+        )
+        resp.raise_for_status()
+        data = (resp.json() or {}).get("data") or {}
+
+        def _num(v: Any) -> Optional[float]:
+            try:
+                if v is None or v == "-":
+                    return None
+                f = float(v)
+                return f if math.isfinite(f) else None
+            except (TypeError, ValueError):
+                return None
+
+        pe = _num(data.get("f162"))
+        pb = _num(data.get("f167"))
+        roe = _num(data.get("f173"))
+        rev_g = _num(data.get("f184"))
+        prof_g = _num(data.get("f185"))
+        gross_m = _num(data.get("f186"))
+        net_m = _num(data.get("f187"))
+        debt_r = _num(data.get("f188"))
+
+        if pe is not None and pe > 0:
+            metrics["pe_ttm"] = pe
+            sources["pe_ttm"] = "eastmoney_direct:f162"
+        if pb is not None and pb > 0:
+            metrics["pb"] = pb
+            sources["pb"] = "eastmoney_direct:f167"
+        if roe is not None:
+            metrics["roe_pct"] = roe / 100.0 if abs(roe) > 1.5 else roe
+            sources["roe_pct"] = "eastmoney_direct:f173"
+        if rev_g is not None:
+            metrics["revenue_growth_pct"] = rev_g / 100.0
+            sources["revenue_growth_pct"] = "eastmoney_direct:f184"
+        if prof_g is not None:
+            metrics["profit_growth_pct"] = prof_g / 100.0
+            sources["profit_growth_pct"] = "eastmoney_direct:f185"
+        if gross_m is not None:
+            metrics["gross_margin_pct"] = gross_m / 100.0
+            sources["gross_margin_pct"] = "eastmoney_direct:f186"
+        if net_m is not None:
+            metrics["net_margin_pct"] = net_m / 100.0
+            sources["net_margin_pct"] = "eastmoney_direct:f187"
+        if debt_r is not None:
+            metrics["debt_to_assets_pct"] = debt_r / 100.0
+            sources["debt_to_assets_pct"] = "eastmoney_direct:f188"
+    except Exception as exc:
+        warnings.append(f"eastmoney_direct_failed:{type(exc).__name__}")
+
+    return {
+        "symbol": sym,
+        "market": market_norm,
+        "fetched_at": datetime.now().isoformat(timespec="seconds"),
+        "metrics": metrics,
+        "metric_sources": sources,
+        "warnings": warnings,
+        "source": "eastmoney_direct",
+    }
+
+
+def _install_fundamental_fallback() -> None:
+    import utils.fundamental_data as fd
+
+    orig_fetch = fd.fetch_fundamental_snapshot
+
+    def _wrapped_fetch(symbol: str, market: str = "a") -> Dict[str, Any]:
+        snap: Dict[str, Any] = {}
+        try:
+            snap = orig_fetch(symbol, market)
+        except Exception:
+            snap = {}
+        if snap and snap.get("metrics"):
+            return snap
+        direct = _fetch_eastmoney_fundamentals_direct(symbol, market)
+        if direct.get("metrics"):
+            return direct
+        return snap or direct
+
+    fd.fetch_fundamental_snapshot = _wrapped_fetch  # type: ignore[assignment]
+
+
+def _config_path() -> Path:
+    assert _DATA_DIR is not None
+    return _DATA_DIR / "market_monitor_config.json"
+
+
+def _snapshot_path() -> Path:
+    assert _DATA_DIR is not None
+    return _DATA_DIR / "resolved_snapshot.json"
+
+
+def _committee_cache_path() -> Path:
+    assert _DATA_DIR is not None
+    return _DATA_DIR / "committee_results_cache.json"
+
+
+def _selection_cache_path() -> Path:
+    assert _DATA_DIR is not None
+    return _DATA_DIR / "selection_cache.json"
+
+
+def _news_cache_path() -> Path:
+    assert _DATA_DIR is not None
+    return _DATA_DIR / "news_cache.json"
+
+
+def _alert_state_path() -> Path:
+    assert _DATA_DIR is not None
+    return _DATA_DIR / "entry_exit_alert_state.json"
+
+
+def _behavioral_state_path() -> Path:
+    assert _DATA_DIR is not None
+    return _DATA_DIR / "behavioral_factor_state.json"
+
+
+def _hk_spatio_state_path() -> Path:
+    assert _DATA_DIR is not None
+    return _DATA_DIR / "hk_spatio_factor_state.json"
+
+
+def _allocation_state_path() -> Path:
+    assert _DATA_DIR is not None
+    return _DATA_DIR / "ashare_allocation_state.json"
+
+
+def _sector_cache_path() -> Path:
+    assert _DATA_DIR is not None
+    return _DATA_DIR / "sector_cache.json"
+
+
+def _safe_num(value: Any, default: float = 0.0) -> float:
+    try:
+        if value is None:
+            return default
+        f = float(value)
+        return f if math.isfinite(f) else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _normalize_symbol_market(symbol: str, market: str = "") -> tuple[str, str]:
+    raw = str(symbol or "").strip().upper()
+    mkt = str(market or "").strip().lower()
+    if raw.endswith(".HK"):
+        raw = raw[:-3].zfill(5)
+        mkt = "hk"
+    elif raw.endswith((".SS", ".SH", ".SZ")):
+        raw = raw[:-3]
+        mkt = "a"
+    elif raw.startswith(("SH", "SZ")) and len(raw) == 8 and raw[2:].isdigit():
+        raw = raw[2:]
+        mkt = "a"
+    if not mkt:
+        mkt = "hk" if (raw.isdigit() and len(raw) == 5) else "a"
+    elif mkt in {"h", "hongkong", "hong_kong", "港股"}:
+        mkt = "hk"
+    elif mkt in {"cn", "ashare", "a股"}:
+        mkt = "a"
+    if mkt == "hk" and raw.isdigit() and len(raw) < 5:
+        raw = raw.zfill(5)
+    return raw, mkt
+
+
+def _load_config_dict() -> Dict[str, Any]:
+    path = _config_path()
+    default_cfg: Dict[str, Any] = {
+        "total_assets": 0.0,
+        "cash": 0.0,
+        "t2_pending_cash": 0.0,
+        "trading_mode": os.getenv("INVEST_TRADING_MODE", "active_profit"),
+        "holdings": [],
+        "watchlist": [],
+    }
+    if not path.exists():
+        path.write_text(json.dumps(default_cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+        return default_cfg
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return default_cfg
+        data.setdefault("holdings", [])
+        data.setdefault("watchlist", [])
+        data.setdefault("cash", 0.0)
+        data.setdefault("t2_pending_cash", 0.0)
+        data.setdefault("total_assets", 0.0)
+        return data
+    except Exception:
+        return default_cfg
+
+
+def _save_config_dict(cfg: Dict[str, Any]) -> None:
+    from utils.safe_persistence import atomic_write_json
+
+    atomic_write_json(_config_path(), cfg)
+
+
+def _open_ledger():
+    from db.account_ledger import AccountLedger
+
+    assert _DATA_DIR is not None
+    ledger = AccountLedger(db_path=str(_DATA_DIR / "accounts.db"))
+    # Bind sync_to_config_and_snapshot so any ledger mutation updates Android's _DATA_DIR files
+    def _android_sync() -> None:
+        try:
+            if _config_path().exists():
+                ledger._publish_account_views(_config_path(), _snapshot_path())
+        except Exception as exc:
+            log.warning("Android ledger sync failed: %s", exc)
+
+    ledger.sync_to_config_and_snapshot = _android_sync  # type: ignore[method-assign]
+    return ledger
+
+
+def init_phone_env(
+    data_dir: str,
+    trading_mode: str = "active_profit",
+    decision_mode: str = "algorithm_only",
+    llm_api_key: str = "",
+    llm_model: str = "gemini-2.5-pro",
+    llm_base_url: str = "",
+) -> str:
+    """Initialize Chaquopy environment variables, storage paths, and runtime shims."""
+    global _DATA_DIR, _INITIALIZED
+
+    _ensure_project_root_on_path()
+    _DATA_DIR = Path(data_dir)
+    _DATA_DIR.mkdir(parents=True, exist_ok=True)
+
+    # Disable server proxy paths in utils.akshare_data and utils.fundamental_data
+    os.environ["INVEST_RUNNING_ON_PHONE"] = "0"
+    os.environ.pop("INVEST_SERVER_IP", None)
+    os.environ.pop("INVEST_SERVER_PORT", None)
+    os.environ["INVEST_NEWS_BROWSER_SOURCES"] = "0"
+    os.environ["INVEST_DATA_DIR"] = str(_DATA_DIR)
+
+    from jobs.trading_mode import normalize_trading_mode
+    from core.decision_mode import normalize_decision_mode
+
+    norm_trading = normalize_trading_mode(trading_mode)
+    norm_decision = normalize_decision_mode(decision_mode)
+    os.environ["INVEST_TRADING_MODE"] = norm_trading
+    os.environ["INVEST_COMMITTEE_MODE"] = norm_decision
+
+    if llm_api_key:
+        os.environ["LLM_API_KEY"] = llm_api_key
+    else:
+        os.environ.pop("LLM_API_KEY", None)
+    os.environ["LLM_MODEL"] = llm_model or "gemini-2.5-pro"
+    if llm_base_url:
+        os.environ["LLM_BASE_URL"] = llm_base_url
+    else:
+        os.environ.pop("LLM_BASE_URL", None)
+    os.environ["LLM_PROVIDER"] = "gemini" if "gemini" in (llm_model or "").lower() else "deepseek"
+
+    _install_exchange_calendars_shim()
+    _install_portfolio_solver_fallback()
+
+    # Point SQLite stores to writable Android data_dir before/after importing modules
+    import db.market_store as market_store
+    market_store.DB_PATH = str(_DATA_DIR / "market_data.db")
+
+    import db.account_ledger as account_ledger
+    account_ledger.DB_PATH = str(_DATA_DIR / "accounts.db")
+
+    import utils.akshare_data as ak_data
+    if getattr(ak_data._STORE, "db_path", "") != os.path.abspath(market_store.DB_PATH):
+        ak_data._STORE = market_store.MarketStore()
+
+    import utils.exchange_fee as ex_fee
+    if getattr(ex_fee._STORE, "db_path", "") != os.path.abspath(market_store.DB_PATH):
+        ex_fee._STORE = market_store.MarketStore()
+
+    import utils.fundamental_data as fund_data
+    fund_data.FUNDAMENTAL_CACHE_DIR = _DATA_DIR / "fundamentals_cache"
+    if not _INITIALIZED:
+        _install_fundamental_fallback()
+
+    import jobs.market_monitor_common as mm_common
+    mm_common.REPORT_DIR = _DATA_DIR / "market_monitor"
+    mm_common.REPORT_DIR.mkdir(parents=True, exist_ok=True)
+    mm_common.CONFIG_PATH = _config_path()
+    mm_common.ENTRY_EXIT_ALERT_STATE_PATH = _alert_state_path()
+    mm_common.LATEST_WINDOW_PATH = _snapshot_path()
+    mm_common.ACTION_EMAIL_STATE_PATH = _DATA_DIR / "action_email_state.json"
+
+    import jobs.market_monitor_entry_exit as mm_ee
+    mm_ee.ENTRY_EXIT_ALERT_STATE_PATH = _alert_state_path()
+
+    import jobs.market_monitor_snapshot as mm_snap
+    mm_snap.LATEST_WINDOW_PATH = _snapshot_path()
+    mm_snap.REPORT_DIR = mm_common.REPORT_DIR
+    mm_snap.SECTOR_CACHE_PATH = _sector_cache_path()
+
+    import jobs.market_monitor_runtime as mm_rt
+    mm_rt.SECTOR_CACHE_PATH = _sector_cache_path()
+
+    import utils.phone_committee as pc
+    pc.CACHE_DIR = _DATA_DIR / "committee_cache"
+
+    cfg = _load_config_dict()
+    ledger = _open_ledger()
+    try:
+        ledger.ensure_initialized(cfg)
+    finally:
+        ledger.close()
+
+    _INITIALIZED = True
+    return json.dumps({"success": True, "data_dir": str(_DATA_DIR)}, ensure_ascii=False)
+
+
+def _require_init() -> None:
+    if not _INITIALIZED or _DATA_DIR is None:
+        raise RuntimeError("phone_engine not initialized; call init_phone_env first")
+
+
+def _load_sector_mapping() -> Dict[str, str]:
+    from jobs.market_monitor_runtime import load_sector_cache_mapping
+
+    return load_sector_cache_mapping(_sector_cache_path())
+
+
+def _load_real_stocks_and_summary(ledger: Any, cfg: Dict[str, Any]):
+    from db.account_ledger import REAL_ACCOUNT
+    from jobs.market_monitor_runtime import _sync_config_account_fields, apply_sector_cache_to_stocks
+
+    ledger.ensure_initialized(cfg)
+    account_stocks = ledger.stocks_for_committee_input(cfg, account=REAL_ACCOUNT)
+    synced_cfg = _sync_config_account_fields(cfg, account_stocks)
+    sector_map = _load_sector_mapping()
+    holdings = apply_sector_cache_to_stocks(list(synced_cfg.get("holdings") or []), sector_map)
+    watchlist = apply_sector_cache_to_stocks(list(synced_cfg.get("watchlist") or []), sector_map)
+
+    summary = ledger.account_summary(REAL_ACCOUNT)
+    cash = float(summary.get("cash_cny", synced_cfg.get("cash", 0.0)) or 0.0)
+    t2_pending = float(summary.get("t2_pending_cash_cny", synced_cfg.get("t2_pending_cash", 0.0)) or 0.0)
+    total_assets = float(synced_cfg.get("total_assets", 0.0) or 0.0)
+    return synced_cfg, holdings, watchlist, cash, t2_pending, total_assets
+
+
+def _compute_live_total_assets(
+    holdings: List[Dict[str, Any]],
+    cash: float,
+    t2_pending: float,
+    prices: Dict[str, Dict[str, Any]],
+    fallback_total: float,
+) -> float:
+    mv = 0.0
+    for h in holdings:
+        sym = str(h.get("symbol") or "").upper()
+        units = _safe_num(h.get("units"))
+        if units <= 0:
+            continue
+        p_info = prices.get(sym) or {}
+        px = _safe_num(p_info.get("price"), _safe_num(h.get("cost")))
+        if px > 0:
+            mv += units * px
+    computed = max(0.0, cash) + max(0.0, t2_pending) + mv
+    return round(computed, 2) if computed > 0 else round(fallback_total, 2)
+
+
+def _read_committee_results_cache() -> Dict[str, Dict[str, Any]]:
+    path = _committee_cache_path()
+    if not path.exists():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        out: Dict[str, Dict[str, Any]] = {}
+        if isinstance(raw, dict):
+            for k, v in raw.items():
+                if isinstance(v, str):
+                    try:
+                        out[k.upper()] = json.loads(v)
+                    except Exception:
+                        pass
+                elif isinstance(v, dict):
+                    out[k.upper()] = v
+        return out
+    except Exception:
+        return {}
+
+
+def _save_committee_results_cache(results_by_symbol: Dict[str, Dict[str, Any]]) -> None:
+    from utils.safe_persistence import atomic_write_json
+
+    serialized = {
+        sym.upper(): json.dumps(val, ensure_ascii=False)
+        for sym, val in results_by_symbol.items()
+    }
+    atomic_write_json(_committee_cache_path(), serialized)
+
+
+def refresh_prices_local() -> str:
+    """Fast 3-minute local price refresh + live entry/exit trigger evaluation."""
+    _require_init()
+    from jobs.market_monitor_entry_exit import update_entry_exit_alert_state
+    from jobs.market_monitor_snapshot import build_monitor_window_snapshot
+    from jobs.trading_mode import DEFAULT_TRADING_MODE, normalize_trading_mode
+    from utils.market_data_provider import fetch_prices
+    from utils.safe_persistence import atomic_write_json
+
+    cfg = _load_config_dict()
+    ledger = _open_ledger()
+    try:
+        synced_cfg, holdings, watchlist, cash, t2_pending, fallback_total = _load_real_stocks_and_summary(ledger, cfg)
+        all_stocks = holdings + watchlist
+        all_symbols = [str(s["symbol"]).upper() for s in all_stocks if s.get("symbol")]
+
+        prices_raw = fetch_prices(all_symbols) if all_symbols else {}
+        prices = {str(k).upper(): v for k, v in prices_raw.items()}
+        total_assets = _compute_live_total_assets(holdings, cash, t2_pending, prices, fallback_total)
+
+        # Update dynamic position_pct based on live market value
+        for s in all_stocks:
+            sym = str(s.get("symbol") or "").upper()
+            units = _safe_num(s.get("units"))
+            px = _safe_num((prices.get(sym) or {}).get("price"), _safe_num(s.get("cost")))
+            if units > 0 and px > 0 and total_assets > 0:
+                s["position_pct"] = round(units * px / total_assets * 100.0, 4)
+
+        cached_results = _read_committee_results_cache()
+        existing_snap: Dict[str, Any] = {}
+        if _snapshot_path().exists():
+            try:
+                existing_snap = json.loads(_snapshot_path().read_text(encoding="utf-8"))
+            except Exception:
+                existing_snap = {}
+        existing_rows = {
+            str(r.get("symbol") or "").upper(): r
+            for r in (existing_snap.get("rows") or [])
+            if isinstance(r, dict) and r.get("symbol")
+        }
+
+        # Build results list combining cached committee output + existing snapshot metadata
+        results: List[Dict[str, Any]] = []
+        for s in all_stocks:
+            sym = str(s.get("symbol") or "").upper()
+            cached = cached_results.get(sym)
+            if cached and cached.get("success"):
+                results.append(cached)
+            elif sym in existing_rows:
+                er = existing_rows[sym]
+                op = er.get("operation") or {}
+                fund = er.get("fundamental") or {}
+                tech = er.get("technical") or {}
+                results.append({
+                    "success": bool(er.get("success", True)),
+                    "symbol": sym,
+                    "name": s.get("name") or er.get("name") or sym,
+                    "market": s.get("market") or er.get("market") or "a",
+                    "sector": s.get("sector") or er.get("sector") or "",
+                    "industry": s.get("industry") or er.get("industry") or "",
+                    "verdict": op.get("verdict") or "HOLD",
+                    "confidence": op.get("confidence") or 0.5,
+                    "suggested_alloc_cny": op.get("suggested_alloc_cny") or 0.0,
+                    "entry_exit_points": er.get("entry_exit_points") or {},
+                    "right_side_trend_gate": er.get("right_side_trend_gate") or {},
+                    "behavioral_factor": er.get("behavioral_factor") or {},
+                    "hk_spatio_factor": er.get("hk_spatio_factor") or {},
+                    "portfolio_optimizer": er.get("portfolio_optimizer") or {},
+                    "fundamental_model": fund.get("model") or "",
+                    "fundamental_score": fund.get("score") or 50.0,
+                    "fundamental_coverage": fund.get("coverage") or 0.0,
+                    "fundamental_anchor_multiplier": fund.get("anchor_multiplier") or 1.0,
+                    "regime": tech.get("regime") or "",
+                    "quant_view": tech.get("quant_view") or "",
+                    "buy_signal_backtest": er.get("buy_signal_backtest") or {},
+                    "decision_synthesis": er.get("decision_synthesis") or {},
+                })
+            else:
+                results.append({
+                    "success": True,
+                    "symbol": sym,
+                    "name": s.get("name") or sym,
+                    "market": s.get("market") or "a",
+                    "sector": s.get("sector") or "",
+                    "industry": s.get("industry") or "",
+                    "verdict": "HOLD",
+                    "confidence": 0.5,
+                    "suggested_alloc_cny": 0.0,
+                    "entry_exit_points": {},
+                })
+
+        holding_symbols = {
+            str(h.get("symbol") or "").upper()
+            for h in holdings
+            if _safe_num(h.get("units")) > 0 or _safe_num(h.get("position_pct")) > 0
+        }
+        confirmed_alerts, watch_rows = update_entry_exit_alert_state(
+            results=results,
+            prices=prices,
+            holding_symbols=holding_symbols,
+            stocks=all_stocks,
+            state_path=_alert_state_path(),
+        )
+
+        # Preserve prior actionable rows for symbols that still match
+        prev_actionable = list(existing_snap.get("actionable") or [])
+        trading_mode = normalize_trading_mode(synced_cfg.get("trading_mode", DEFAULT_TRADING_MODE))
+        now_time = datetime.now(_SHANGHAI_TZ).strftime("%H:%M")
+
+        snapshot = build_monitor_window_snapshot(
+            round_time=now_time,
+            results=results,
+            actionable=prev_actionable,
+            prices=prices,
+            stocks=all_stocks,
+            entry_exit_watch=watch_rows,
+            entry_exit_alerts=confirmed_alerts,
+            suppressed_alerts=[],
+            cash=cash,
+            total_assets=total_assets,
+            t2_pending_cash=t2_pending,
+            trading_mode=trading_mode,
+            monitor_action_email_enabled=False,
+        )
+        atomic_write_json(_snapshot_path(), snapshot)
+        return json.dumps(
+            {"success": True, "snapshot": snapshot, "confirmed_alerts": confirmed_alerts},
+            ensure_ascii=False,
+        )
+    except Exception as exc:
+        log.exception("refresh_prices_local failed: %s", exc)
+        return json.dumps({"success": False, "error": f"{type(exc).__name__}: {exc}"}, ensure_ascii=False)
+    finally:
+        ledger.close()
+
+
+def _analyze_symbol_local(
+    *,
+    stock: Dict[str, Any],
+    all_holdings: List[Dict[str, Any]],
+    price_info: Dict[str, Any],
+    total_assets: float,
+    cash: float,
+    t2_pending: float,
+    behavioral_factor: Optional[Dict[str, Any]] = None,
+    hk_spatio_factor: Optional[Dict[str, Any]] = None,
+    portfolio_decision: Optional[Dict[str, Any]] = None,
+    max_debate_rounds: int = 2,
+    news_brief: str = "",
+) -> Dict[str, Any]:
+    """Run full desktop-synced decision pipeline locally for a single symbol."""
+    t0 = datetime.now()
+    symbol, market = _normalize_symbol_market(str(stock.get("symbol") or ""), str(stock.get("market") or ""))
+    name = str(stock.get("name") or price_info.get("name") or symbol)
+    sector = str(stock.get("sector") or "")
+    industry = str(stock.get("industry") or sector)
+    position_pct = _safe_num(stock.get("position_pct"))
+    target_position_pct = stock.get("target_position_pct", stock.get("target_pct"))
+    cost = _safe_num(stock.get("cost"))
+    min_lot_size = int(_safe_num(stock.get("min_lot_size"), 100) or 100)
+    if symbol.startswith("688") and position_pct == 0:
+        min_lot_size = max(min_lot_size, 200)
+
+    current_price = _safe_num(price_info.get("price"))
+    change_pct = _safe_num(price_info.get("change_pct"))
+
+    from core.decision_mode import ALGORITHM_ONLY, normalize_decision_mode
+    resolved_decision_mode = normalize_decision_mode(
+        os.getenv("INVEST_COMMITTEE_MODE", ALGORITHM_ONLY), market=market
+    )
+    # Force algorithm_only if LLM mode requested without API key
+    if resolved_decision_mode != ALGORITHM_ONLY and not (os.getenv("LLM_API_KEY") or os.getenv("DEEPSEEK_API_KEY")):
+        resolved_decision_mode = ALGORITHM_ONLY
+    algorithm_only = resolved_decision_mode == ALGORITHM_ONLY
+
+    from utils.akshare_data import get_history_data, analyze_multi_timeframe, get_macro_data
+    from utils.market_metrics import compute_metrics
+    from core.regime import format_regime_brief
+
+    if current_price <= 0:
+        try:
+            df_short = get_history_data(symbol, "5d")
+            if df_short is not None and not df_short.empty:
+                current_price = float(df_short["Close"].iloc[-1])
+        except Exception:
+            pass
+
+    df_2y = get_history_data(symbol, "2y")
+    tech_report = ""
+    metrics: Dict[str, Any] = {}
+    if df_2y is not None and not df_2y.empty:
+        tech_report = analyze_multi_timeframe(df_2y, symbol)
+        metrics = compute_metrics(df_2y)
+
+    if not metrics or metrics.get("ma20") is None:
+        market_data = "市场数据暂缺（历史K线为空）"
+        regime_brief = "无技术判定（数据为空）"
+        macro_data_str = ""
+    else:
+        regime_brief = format_regime_brief(metrics, symbol=symbol)
+        macro_data_str = get_macro_data()
+        market_data = f"{macro_data_str}\n\n--- 技术分析 ---\n{tech_report}\n\n--- REGIME ---\n{regime_brief}"
+
+    # Fundamentals (direct Eastmoney fallback enabled)
+    from core.fundamental_model import assess_fundamentals
+    from utils.fundamental_data import get_fundamental_snapshot
+
+    fundamental_snapshot = get_fundamental_snapshot(symbol, market)
+    auto_fundamentals = fundamental_snapshot.get("metrics", {})
+    merged_fundamentals = {**auto_fundamentals, **(stock.get("fundamentals") or {})}
+    fundamental_assessment = assess_fundamentals(
+        symbol=symbol,
+        name=name,
+        sector=sector,
+        industry=industry,
+        market=market,
+        metrics=merged_fundamentals,
+    )
+    fundamental_brief = fundamental_assessment.summary_text()
+    fundamental_brief += f"\nDATA_SOURCE: {fundamental_snapshot.get('source', 'local')} metrics={len(auto_fundamentals)}"
+    market_data += f"\n\n--- FUNDAMENTAL MODEL ---\n{fundamental_brief}"
+
+    # Factor assessments
+    behavioral_assessment = None
+    hk_spatio_assessment = None
+    if market == "a":
+        from core.ashare_behavioral_factor import AShareBehavioralAssessment, assess_single_behavioral_history
+        if behavioral_factor:
+            behavioral_assessment = AShareBehavioralAssessment.from_mapping(behavioral_factor)
+        if behavioral_assessment is None and df_2y is not None and not df_2y.empty:
+            behavioral_assessment = assess_single_behavioral_history(symbol, df_2y)
+        if behavioral_assessment is not None:
+            market_data += behavioral_assessment.audit_text()
+    elif market == "hk":
+        from core.hk_spatio_temporal_factor import (
+            HKSpatioTemporalAssessment,
+            assess_single_hk_spatio_history,
+            normalize_hk_symbol,
+        )
+        if hk_spatio_factor:
+            hk_spatio_assessment = HKSpatioTemporalAssessment.from_mapping(hk_spatio_factor)
+        if hk_spatio_assessment is None and df_2y is not None and not df_2y.empty:
+            hk_spatio_assessment = assess_single_hk_spatio_history(normalize_hk_symbol(symbol), df_2y)
+        if hk_spatio_assessment is not None:
+            market_data += hk_spatio_assessment.audit_text()
+
+    if news_brief:
+        macro_data_str = f"{macro_data_str}\n\n## 当前新闻\n{news_brief}".strip()
+
+    if algorithm_only:
+        macro_view = (
+            "ALGORITHM_ONLY_MACRO: 未调用LLM宏观角色；"
+            "本轮只使用价格、对应市场因子、基本面、regime和交易约束。"
+        )
+        if news_brief:
+            macro_view += f"\nNEWS_BRIEF_USED_AS_TEXT_ONLY:\n{news_brief[:800]}"
+    else:
+        from core.committee import run_macro_view
+        macro_view = run_macro_view(macro_data_str)
+
+    # Portfolio summary
+    safe_total = max(total_assets, 1.0)
+    lines = [
+        "## 投资组合概览",
+        f"- 总资产约: ¥{total_assets:,.0f}",
+        f"- 可用现金: ¥{cash:,.0f} ({cash / safe_total * 100:.1f}%)",
+        f"- 持仓数: {len(all_holdings) + (1 if position_pct > 0 else 0)} 只",
+        "",
+        "### 当前持仓明细",
+        f"- **{name}** ({symbol}): 仓位 {position_pct:.1f}%, 成本 ¥{cost:.2f}, 现价 ¥{current_price or 'N/A'}, 集中度 {position_pct:.1f}%",
+    ]
+    for h in all_holdings:
+        lines.append(
+            f"- {h.get('name', h.get('symbol'))} ({h.get('symbol')}): "
+            f"仓位 {_safe_num(h.get('weight_pct')):.1f}%, 成本 ¥{_safe_num(h.get('cost')):.2f}"
+        )
+    portfolio_summary = "\n".join(lines) + f"\n\n### 基本面数学模型锚点\n{fundamental_brief}"
+
+    from core.committee import CommitteeReport, run_wealth_context_view
+    wealth_context = run_wealth_context_view(None, cash)
+    asset = {"symbol": symbol, "display_name": name}
+
+    if algorithm_only:
+        factor_line = "A股行为因子: unavailable"
+        if behavioral_assessment is not None:
+            factor_line = (
+                f"A股行为因子: score={behavioral_assessment.score:.2f} "
+                f"selected={str(behavioral_assessment.selected).lower()} "
+                f"target_weight={behavioral_assessment.target_weight_pct:.2f}% "
+                f"low_confidence={str(behavioral_assessment.low_confidence).lower()}"
+            )
+        elif hk_spatio_assessment is not None:
+            factor_line = (
+                f"港股时空动量: score={hk_spatio_assessment.score:.2f} "
+                f"selected={str(hk_spatio_assessment.selected).lower()} "
+                f"target_weight={hk_spatio_assessment.target_weight_pct:.2f}% "
+                f"low_confidence={str(hk_spatio_assessment.low_confidence).lower()}"
+            )
+        report = CommitteeReport(
+            asset=asset,
+            macro_view=macro_view,
+            wealth_context_view=wealth_context,
+            quant_view=f"ALGORITHM_ONLY_QUANT: 未调用LLM量化角色。\n{regime_brief}\n{factor_line}",
+            risk_view=(
+                f"ALGORITHM_ONLY_RISK: 未调用LLM风控角色。\n"
+                f"position_pct={position_pct:.2f}% available_cash={cash:.2f} t2_pending={t2_pending:.2f}"
+            ),
+            cio_memo=(
+                "[ALGORITHM_ONLY_MODE]\nVERDICT: HOLD\nCONFIDENCE: 0.50\n"
+                "ALLOC_CNY: 0\nDOMINANT_VIEW: algorithm\n"
+                "NOTE: 本地确定性算法直出，本轮未调用LLM委员会。"
+            ),
+            market_data=market_data,
+            portfolio_summary=portfolio_summary,
+            prior_insights="",
+        )
+        cio_memo = report.cio_memo or ""
+        parsed: Dict[str, Any] = {"verdict": "HOLD", "confidence": 0.50, "alloc_cny": 0, "dominant_view": "algorithm"}
+    else:
+        from core.committee import parse_cio_memo, run_committee
+        res = run_committee(
+            asset=asset,
+            market_data=market_data,
+            macro_view=macro_view,
+            portfolio_summary=portfolio_summary,
+            prior_insights="",
+            regime_brief=regime_brief,
+            wealth_context_view=wealth_context,
+            current_price=current_price or None,
+            persist_to_memory=False,
+            max_debate_rounds=max_debate_rounds,
+        )
+        report = res.get("report")
+        if report is None:
+            return {
+                "success": False,
+                "symbol": symbol,
+                "name": name,
+                "market": market,
+                "error": f"委员会返回空 report: {res.get('error', 'unknown')}",
+                "elapsed_sec": round((datetime.now() - t0).total_seconds(), 1),
+            }
+        cio_memo = report.cio_memo or ""
+        parsed = parse_cio_memo(cio_memo, current_price=current_price)
+
+    atr_pct = metrics.get("atr_pct") if metrics else None
+    if atr_pct and current_price > 0:
+        atr_amount = current_price * atr_pct / 100
+        cio_memo += (
+            f"\n[ATR] ATR={atr_amount:.2f}({atr_pct:.1f}%) "
+            f"止损2N={current_price - 2 * atr_amount:.2f} 止盈3N={current_price + 3 * atr_amount:.2f}"
+        )
+
+    regime_probability = None
+    conditional_return_stats = None
+    try:
+        from core.regime_probability import (
+            build_probability_table_from_ohlc,
+            get_conditional_return_stats,
+            get_regime_probability,
+        )
+        regime_label = ""
+        for line in regime_brief.splitlines():
+            if line.startswith("REGIME:"):
+                regime_label = line.split(":", 1)[1].strip()
+                break
+        if regime_label:
+            prob_table = build_probability_table_from_ohlc([symbol])
+            regime_probability = get_regime_probability(symbol, regime_label, table=prob_table)
+            conditional_return_stats = get_conditional_return_stats(symbol, regime_label)
+    except Exception as exc:
+        log.warning("regime 概率表不可用: %s", exc)
+
+    from core.buy_signal_miner import mine_historical_buy_signals
+    from core.decision_optimizer import optimize_committee_decision
+    from core.decision_synthesis import synthesize_decision
+    from core.entry_exit_points import compute_entry_exit_points
+    from core.right_side_trend_gate import evaluate_right_side_trend_gate
+    from core.transaction_cost_portfolio import portfolio_decision_as_optimizer
+
+    use_portfolio = bool(portfolio_decision and portfolio_decision.get("model"))
+    if use_portfolio:
+        opt = portfolio_decision_as_optimizer(
+            portfolio_decision, price=current_price or 0.0, factor=behavioral_assessment
+        )
+    else:
+        opt = optimize_committee_decision(
+            parsed=parsed,
+            metrics=metrics,
+            symbol=symbol,
+            regime_brief=regime_brief,
+            current_price=current_price,
+            total_assets=total_assets,
+            available_cash=cash,
+            position_pct=position_pct,
+            min_lot_size=min_lot_size,
+            bl_anchor_target_pct=target_position_pct,
+            market=market,
+            risk_preference="moderate",
+            regime_probability=regime_probability,
+            conditional_return_stats=conditional_return_stats,
+            fundamental_assessment=fundamental_assessment,
+            position_exit_policy=None,
+            behavioral_assessment=behavioral_assessment,
+            hk_spatio_assessment=hk_spatio_assessment,
+            require_a_share_behavioral=True,
+            require_hk_spatio=True,
+        )
+
+    entry_exit_plan = compute_entry_exit_points(
+        symbol=symbol,
+        current_price=current_price,
+        metrics=metrics,
+        regime_brief=regime_brief,
+        market=market,
+        conditional_return_stats=conditional_return_stats,
+        expected_return_pct=opt.expected_return_pct,
+    )
+    right_side_gate = evaluate_right_side_trend_gate(
+        metrics=metrics,
+        regime_brief=regime_brief,
+        optimizer_expected_return_pct=opt.expected_return_pct,
+        entry_exit_points=entry_exit_plan.as_dict(),
+        conditional_return_stats=conditional_return_stats,
+        quant_view=report.quant_view or "",
+        risk_view=report.risk_view or "",
+        cio_memo=cio_memo,
+        market=market,
+        is_holding=position_pct > 0,
+    )
+
+    opt_audit_text = (
+        "\n[PORTFOLIO_OPTIMIZER]\n" + json.dumps(portfolio_decision, ensure_ascii=False)
+        if use_portfolio
+        else opt.audit_text()
+    )
+    entry_exit_audit_text = entry_exit_plan.audit_text()
+    right_side_gate_text = right_side_gate.audit_text()
+
+    optimizer_review = ""
+    if not algorithm_only:
+        try:
+            from core.committee import run_optimizer_review_view
+            optimizer_review = run_optimizer_review_view(
+                asset=asset,
+                optimizer_audit=opt_audit_text,
+                entry_exit_audit=entry_exit_audit_text,
+                right_side_gate_audit=right_side_gate_text,
+                position_exit_policy_audit="",
+                regime_brief=regime_brief,
+                fundamental_brief=fundamental_brief,
+            )
+        except Exception as exc:
+            optimizer_review = f"[WORKER_UNAVAILABLE] reason=optimizer_review_failed exc_type={type(exc).__name__}"
+
+    has_loss = position_pct > 0 and cost > 0 and current_price > 0 and current_price < cost
+    if (not algorithm_only) and not use_portfolio and has_loss and opt.verdict in ("SELL", "TRIM"):
+        cio_memo += (
+            f"\n[FLOATING_LOSS_PROTECT] 持仓浮亏({(current_price / cost - 1) * 100:.1f}%)，"
+            f"优化器{opt.verdict}→保留LLM裁决，需人工判断"
+        )
+        parsed["alloc_cny"] = 0
+        parsed["target_position_pct"] = max(5.0, min(position_pct, 35.0))
+    else:
+        right_side_blocked = position_pct <= 0 and opt.verdict in {"BUY", "ACCUMULATE"} and not right_side_gate.allow
+        if right_side_blocked:
+            cio_memo += f"\n[RIGHT_SIDE_GATE_BLOCK] {opt.verdict} -> HOLD reason={right_side_gate.reason}"
+            parsed["verdict"] = "HOLD"
+            parsed["confidence"] = min(opt.confidence, 0.55)
+            parsed["alloc_cny"] = 0
+        else:
+            parsed["verdict"] = opt.verdict
+            parsed["confidence"] = opt.confidence
+            parsed["alloc_cny"] = opt.alloc_cny
+
+    cio_memo += opt_audit_text + entry_exit_audit_text + right_side_gate_text
+    if optimizer_review:
+        cio_memo += f"\n\n[OPTIMIZER_LLM_REVIEW]\n{optimizer_review}"
+
+    buy_signal_backtest = mine_historical_buy_signals(symbol, df_2y)
+    decision_synthesis = synthesize_decision(
+        symbol=symbol,
+        name=name,
+        optimizer=opt,
+        parsed=parsed,
+        entry_exit_points=entry_exit_plan.as_dict(),
+        right_side_gate=right_side_gate.as_dict(),
+        position_exit_policy={},
+        optimizer_review=optimizer_review,
+        current_price=current_price,
+        is_holding=(position_pct > 0),
+        portfolio_optimizer=portfolio_decision,
+    )
+    cio_memo += decision_synthesis.audit_text()
+
+    from utils.phone_committee import build_mobile_recommendation_text
+    formatted_text = build_mobile_recommendation_text(
+        symbol=symbol,
+        name=name,
+        market=market,
+        current_price=current_price,
+        change_pct=change_pct,
+        verdict=parsed.get("verdict", "HOLD"),
+        confidence=float(parsed.get("confidence", 0.0)),
+        suggested_alloc_cny=float(parsed.get("alloc_cny", 0.0)),
+        is_holding=(position_pct > 0),
+        entry_exit_points=entry_exit_plan.as_dict(),
+        position_exit_policy={},
+        right_side_trend_gate=right_side_gate.as_dict(),
+        fundamental_score=float(fundamental_assessment.score),
+        regime_brief=regime_brief,
+        cio_memo=cio_memo,
+        is_from_cache=False,
+        decision_synthesis=decision_synthesis.as_dict(),
+        buy_signal_backtest=buy_signal_backtest.as_dict(),
+        behavioral_factor=behavioral_assessment.as_dict() if behavioral_assessment is not None else {},
+        hk_spatio_factor=hk_spatio_assessment.as_dict() if hk_spatio_assessment is not None else {},
+        decision_mode=resolved_decision_mode,
+    )
+
+    elapsed = round((datetime.now() - t0).total_seconds(), 1)
+    return {
+        "success": True,
+        "symbol": symbol,
+        "name": name,
+        "market": market,
+        "sector": sector,
+        "industry": industry,
+        "verdict": parsed.get("verdict", "HOLD"),
+        "confidence": float(parsed.get("confidence", 0.0)),
+        "dominant_view": parsed.get("dominant_view", "algorithm"),
+        "suggested_alloc_cny": float(parsed.get("alloc_cny", 0.0)),
+        "cio_memo": cio_memo,
+        "formatted_recommendation": formatted_text,
+        "macro_view": report.macro_view or "",
+        "quant_view": report.quant_view or "",
+        "risk_view": report.risk_view or "",
+        "market_data": market_data[:2000],
+        "regime": regime_brief[:500],
+        "fundamental_model": fundamental_assessment.model_key,
+        "fundamental_score": float(fundamental_assessment.score),
+        "fundamental_coverage": float(fundamental_assessment.coverage),
+        "fundamental_anchor_multiplier": float(fundamental_assessment.anchor_multiplier),
+        "entry_exit_points": entry_exit_plan.as_dict(),
+        "position_exit_policy": {},
+        "right_side_trend_gate": right_side_gate.as_dict(),
+        "optimizer_review": optimizer_review,
+        "decision_mode": resolved_decision_mode,
+        "decision_synthesis": decision_synthesis.as_dict(),
+        "buy_signal_backtest": buy_signal_backtest.as_dict(),
+        "behavioral_factor": behavioral_assessment.as_dict() if behavioral_assessment is not None else {},
+        "hk_spatio_factor": hk_spatio_assessment.as_dict() if hk_spatio_assessment is not None else {},
+        "portfolio_optimizer": portfolio_decision or {},
+        "price_info": price_info,
+        "elapsed_sec": elapsed,
+    }
+
+
+def _prepare_portfolio_decisions(
+    *,
+    ledger: Any,
+    all_stocks: List[Dict[str, Any]],
+    prices: Dict[str, Dict[str, Any]],
+    behavioral_factors: Dict[str, Dict[str, Any]],
+    trading_mode: str,
+    cfg: Dict[str, Any],
+) -> Dict[str, Dict[str, Any]]:
+    from services.ashare_allocation import enabled as portfolio_enabled, is_ashare, prepare_account_plan, preview_active_decision
+
+    if not portfolio_enabled(cfg):
+        return {}
+    out: Dict[str, Dict[str, Any]] = {}
+    state_file = _allocation_state_path()
+    try:
+        summary = ledger.account_summary("real")
+        account_holdings = ledger.list_holdings("real")
+        trades = ledger.list_trades("real", limit=100000)
+        prepare_account_plan(
+            account="real",
+            holdings=account_holdings,
+            trades=trades,
+            cash=summary.get("cash_cny", 0.0),
+            pending_cash=summary.get("t2_pending_cash_cny", 0.0),
+            prices=prices,
+            factors=behavioral_factors,
+            trading_mode=trading_mode,
+            state_path=state_file,
+        )
+        for s in all_stocks:
+            if is_ashare(s):
+                sym = str(s["symbol"]).upper()
+                out[sym] = preview_active_decision(
+                    sym,
+                    account="real",
+                    price_info=prices.get(sym) or {},
+                    state_path=state_file,
+                    ledger=ledger,
+                    require_market_open=False,
+                )
+    except Exception as exc:
+        log.warning("A股组合计划暂停: %s", exc)
+    return out
+
+
+def run_full_analysis_local() -> str:
+    """Run full desktop-equivalent monitor round locally (factors + portfolio optimizer + guards + snapshot)."""
+    _require_init()
+    from core.hk_spatio_temporal_factor import normalize_hk_symbol
+    from jobs.market_monitor_alerts import select_optimal_actionable_alerts
+    from jobs.market_monitor_entry_exit import load_entry_exit_alert_state, update_entry_exit_alert_state
+    from jobs.market_monitor_guards import apply_limit_up_guard, apply_repeated_trade_guard
+    from jobs.market_monitor_quotes import build_behavioral_factor_context, build_hk_spatio_factor_context
+    from jobs.market_monitor_runtime import build_holdings_list
+    from jobs.market_monitor_snapshot import build_monitor_window_snapshot
+    from jobs.trading_mode import DEFAULT_TRADING_MODE, normalize_trading_mode
+    from utils.market_data_provider import fetch_prices
+    from utils.safe_persistence import atomic_write_json
+
+    cfg = _load_config_dict()
+    ledger = _open_ledger()
+    try:
+        synced_cfg, holdings, watchlist, cash, t2_pending, fallback_total = _load_real_stocks_and_summary(ledger, cfg)
+        all_stocks = holdings + watchlist
+        all_symbols = [str(s["symbol"]).upper() for s in all_stocks if s.get("symbol")]
+        trading_mode = normalize_trading_mode(synced_cfg.get("trading_mode", DEFAULT_TRADING_MODE))
+
+        prices_raw = fetch_prices(all_symbols) if all_symbols else {}
+        prices = {str(k).upper(): v for k, v in prices_raw.items()}
+        total_assets = _compute_live_total_assets(holdings, cash, t2_pending, prices, fallback_total)
+
+        for s in all_stocks:
+            sym = str(s.get("symbol") or "").upper()
+            units = _safe_num(s.get("units"))
+            px = _safe_num((prices.get(sym) or {}).get("price"), _safe_num(s.get("cost")))
+            if units > 0 and px > 0 and total_assets > 0:
+                s["position_pct"] = round(units * px / total_assets * 100.0, 4)
+
+        try:
+            behavioral_factors = build_behavioral_factor_context(all_stocks, state_path=_behavioral_state_path())
+        except Exception as exc:
+            log.warning("A股行为因子横截面不可用: %s", exc)
+            behavioral_factors = {}
+
+        try:
+            hk_spatio_factors = build_hk_spatio_factor_context(all_stocks, state_path=_hk_spatio_state_path())
+        except Exception as exc:
+            log.warning("港股时空动量横截面不可用: %s", exc)
+            hk_spatio_factors = {}
+
+        portfolio_decisions = _prepare_portfolio_decisions(
+            ledger=ledger,
+            all_stocks=all_stocks,
+            prices=prices,
+            behavioral_factors=behavioral_factors,
+            trading_mode=trading_mode,
+            cfg=synced_cfg,
+        )
+
+        entry_exit_state_before = load_entry_exit_alert_state(_alert_state_path())
+        results: List[Dict[str, Any]] = []
+        results_by_sym: Dict[str, Dict[str, Any]] = _read_committee_results_cache()
+        today_iso = datetime.now(_SHANGHAI_TZ).date().isoformat()
+
+        for stock in all_stocks:
+            sym = str(stock.get("symbol") or "").upper()
+            price_info = prices.get(sym) or {}
+            if not price_info or _safe_num(price_info.get("price")) <= 0:
+                results.append({"success": False, "symbol": sym, "name": stock.get("name", sym), "error": "行情缺失"})
+                continue
+
+            other_holdings = build_holdings_list(holdings, sym)
+            res = _analyze_symbol_local(
+                stock=stock,
+                all_holdings=other_holdings,
+                price_info=price_info,
+                total_assets=total_assets,
+                cash=cash,
+                t2_pending=t2_pending,
+                behavioral_factor=behavioral_factors.get(sym),
+                hk_spatio_factor=hk_spatio_factors.get(normalize_hk_symbol(sym)),
+                portfolio_decision=portfolio_decisions.get(sym),
+                max_debate_rounds=2,
+            )
+            if res.get("success"):
+                analysis_id = ledger.new_analysis_id(sym, "phone")
+                res["analysis_id"] = analysis_id
+                res = apply_repeated_trade_guard(
+                    res,
+                    stock=stock,
+                    current_price=_safe_num(price_info.get("price")),
+                    ledger=ledger,
+                    entry_exit_state=entry_exit_state_before,
+                    account="real",
+                )
+                res = apply_limit_up_guard(res, price_info=price_info)
+                try:
+                    ledger.record_decision(res, account="real", analysis_id=analysis_id, trade_date=today_iso)
+                except Exception as exc:
+                    log.warning("真实账户决策记录失败 %s: %s", sym, exc)
+                results_by_sym[sym] = res
+            results.append(res)
+
+        actionable, suppressed_alerts = select_optimal_actionable_alerts(
+            results=results,
+            prices=prices,
+            cash=cash,
+            stocks=all_stocks,
+            entry_exit_state=entry_exit_state_before,
+            max_alerts=int(synced_cfg.get("max_action_alerts", 4) or 4),
+            portfolio_value=total_assets,
+            max_single_position_pct=float(synced_cfg.get("max_single_position_pct", 25.0) or 25.0),
+            max_sector_position_pct=float(synced_cfg.get("max_sector_position_pct", 35.0) or 35.0),
+            trading_mode=trading_mode,
+        )
+
+        holding_symbols = {
+            str(h.get("symbol") or "").upper()
+            for h in holdings
+            if _safe_num(h.get("units")) > 0 or _safe_num(h.get("position_pct")) > 0
+        }
+        entry_exit_alerts, entry_exit_watch = update_entry_exit_alert_state(
+            results=results,
+            prices=prices,
+            holding_symbols=holding_symbols,
+            stocks=all_stocks,
+            state_path=_alert_state_path(),
+        )
+
+        now_time = datetime.now(_SHANGHAI_TZ).strftime("%H:%M")
+        snapshot = build_monitor_window_snapshot(
+            round_time=now_time,
+            results=results,
+            actionable=actionable,
+            prices=prices,
+            stocks=all_stocks,
+            entry_exit_watch=entry_exit_watch,
+            entry_exit_alerts=entry_exit_alerts,
+            suppressed_alerts=suppressed_alerts,
+            cash=cash,
+            total_assets=total_assets,
+            t2_pending_cash=t2_pending,
+            trading_mode=trading_mode,
+            monitor_action_email_enabled=False,
+        )
+        atomic_write_json(_snapshot_path(), snapshot)
+        _save_committee_results_cache(results_by_sym)
+
+        return json.dumps(
+            {"success": True, "snapshot": snapshot, "confirmed_alerts": entry_exit_alerts},
+            ensure_ascii=False,
+        )
+    except Exception as exc:
+        log.exception("run_full_analysis_local failed: %s", exc)
+        return json.dumps({"success": False, "error": f"{type(exc).__name__}: {exc}"}, ensure_ascii=False)
+    finally:
+        ledger.close()
+
+
+def run_single_analysis_local(
+    symbol: str,
+    name: str = "",
+    market: str = "a",
+    sector: str = "",
+    industry: str = "",
+) -> str:
+    """Analyze a single stock (holding, watchlist, or searched symbol) locally."""
+    _require_init()
+    from core.hk_spatio_temporal_factor import normalize_hk_symbol
+    from jobs.market_monitor_entry_exit import load_entry_exit_alert_state
+    from jobs.market_monitor_guards import apply_limit_up_guard, apply_repeated_trade_guard
+    from jobs.market_monitor_quotes import build_behavioral_factor_context, build_hk_spatio_factor_context
+    from jobs.market_monitor_runtime import build_holdings_list
+    from jobs.trading_mode import DEFAULT_TRADING_MODE, normalize_trading_mode
+    from utils.market_data_provider import fetch_prices
+
+    norm_sym, norm_mkt = _normalize_symbol_market(symbol, market)
+    cfg = _load_config_dict()
+    ledger = _open_ledger()
+    try:
+        synced_cfg, holdings, watchlist, cash, t2_pending, fallback_total = _load_real_stocks_and_summary(ledger, cfg)
+        all_stocks = holdings + watchlist
+        stock = next((s for s in all_stocks if str(s.get("symbol") or "").upper() == norm_sym), None)
+        if stock is None:
+            stock = {
+                "symbol": norm_sym,
+                "name": name or norm_sym,
+                "market": norm_mkt,
+                "sector": sector,
+                "industry": industry or sector,
+                "position_pct": 0.0,
+                "cost": 0.0,
+                "units": 0.0,
+                "min_lot_size": 200 if norm_sym.startswith("688") else 100,
+            }
+            factor_universe = [*all_stocks, stock]
+        else:
+            factor_universe = all_stocks
+
+        batch_syms = list({norm_sym, *[str(s.get("symbol") or "").upper() for s in factor_universe if s.get("symbol")]})
+        prices_raw = fetch_prices(batch_syms)
+        prices = {str(k).upper(): v for k, v in prices_raw.items()}
+        price_info = prices.get(norm_sym) or {"price": 0.0, "prev_close": 0.0, "change_pct": 0.0, "name": name or norm_sym}
+        total_assets = _compute_live_total_assets(holdings, cash, t2_pending, prices, fallback_total)
+
+        behavioral_factors: Dict[str, Dict[str, Any]] = {}
+        behavioral_factor = None
+        hk_spatio_factor = None
+        if norm_mkt == "a":
+            try:
+                behavioral_factors = build_behavioral_factor_context(
+                    factor_universe, state_path=_behavioral_state_path()
+                )
+                behavioral_factor = behavioral_factors.get(norm_sym)
+            except Exception as exc:
+                log.warning("单标的行为因子计算失败: %s", exc)
+        elif norm_mkt == "hk":
+            try:
+                hk_spatio_factor = build_hk_spatio_factor_context(
+                    factor_universe, state_path=_hk_spatio_state_path()
+                ).get(normalize_hk_symbol(norm_sym))
+            except Exception as exc:
+                log.warning("单标的港股因子计算失败: %s", exc)
+
+        trading_mode = normalize_trading_mode(synced_cfg.get("trading_mode", DEFAULT_TRADING_MODE))
+        portfolio_decision = None
+        if norm_mkt == "a" and any(str(s.get("symbol") or "").upper() == norm_sym for s in all_stocks):
+            all_p = _prepare_portfolio_decisions(
+                ledger=ledger,
+                all_stocks=all_stocks,
+                prices=prices,
+                behavioral_factors=behavioral_factors,
+                trading_mode=trading_mode,
+                cfg=synced_cfg,
+            )
+            portfolio_decision = all_p.get(norm_sym)
+
+        other_holdings = build_holdings_list(holdings, norm_sym)
+        res = _analyze_symbol_local(
+            stock=stock,
+            all_holdings=other_holdings,
+            price_info=price_info,
+            total_assets=total_assets,
+            cash=cash,
+            t2_pending=t2_pending,
+            behavioral_factor=behavioral_factor,
+            hk_spatio_factor=hk_spatio_factor,
+            portfolio_decision=portfolio_decision,
+            max_debate_rounds=4,
+        )
+        if res.get("success"):
+            entry_exit_state = load_entry_exit_alert_state(_alert_state_path())
+            res = apply_repeated_trade_guard(
+                res,
+                stock=stock,
+                current_price=_safe_num(price_info.get("price")),
+                ledger=ledger,
+                entry_exit_state=entry_exit_state,
+                account="real",
+            )
+            res = apply_limit_up_guard(res, price_info=price_info)
+            analysis_id = ledger.new_analysis_id(norm_sym, "phone_single")
+            res["analysis_id"] = analysis_id
+            try:
+                ledger.record_decision(res, account="real", analysis_id=analysis_id)
+            except Exception as exc:
+                log.warning("记录单标的决策失败: %s", exc)
+
+            cached = _read_committee_results_cache()
+            cached[norm_sym] = res
+            _save_committee_results_cache(cached)
+
+        return json.dumps(res, ensure_ascii=False)
+    except Exception as exc:
+        log.exception("run_single_analysis_local failed: %s", exc)
+        return json.dumps({"success": False, "symbol": norm_sym, "error": f"{type(exc).__name__}: {exc}"}, ensure_ascii=False)
+    finally:
+        ledger.close()
+
+
+def _fetch_eastmoney_sector_flows_direct(*, max_sectors: int = 8, max_leaders: int = 5) -> List[Dict[str, Any]]:
+    """Fetch top A-share industry sector fund flows & leaders directly from Eastmoney JSON API."""
+    headers = {"User-Agent": "Mozilla/5.0", "Referer": "https://data.eastmoney.com/"}
+    try:
+        resp = requests.get(
+            "https://push2.eastmoney.com/api/qt/clist/get",
+            params={
+                "pn": 1,
+                "pz": max_sectors,
+                "po": 1,
+                "np": 1,
+                "fltt": 2,
+                "invt": 2,
+                "fid": "f62",
+                "fs": "m:90+t:2+f:!50",
+                "fields": "f12,f14,f2,f3,f62,f184,f204,f205",
+            },
+            headers=headers,
+            timeout=12,
+        )
+        resp.raise_for_status()
+        diff = ((resp.json() or {}).get("data") or {}).get("diff") or []
+    except Exception as exc:
+        log.warning("Eastmoney sector fund flow fetch failed: %s", exc)
+        return []
+
+    rows: List[Dict[str, Any]] = []
+    for index, item in enumerate(diff[:max_sectors], start=1):
+        board_code = str(item.get("f12") or "").strip()
+        sector_name = str(item.get("f14") or "").strip()
+        if not board_code or not sector_name:
+            continue
+        leaders: List[Dict[str, Any]] = []
+        leader_code = str(item.get("f205") or "").strip()
+        leader_name = str(item.get("f204") or "").strip()
+        if leader_code.isdigit() and len(leader_code) == 6:
+            leaders.append({
+                "symbol": leader_code,
+                "name": leader_name or leader_code,
+                "reason": f"{sector_name}板块领涨/主力资金关注",
+                "main_net_inflow_cny": _safe_num(item.get("f62")),
+                "change_pct": _safe_num(item.get("f3")),
+            })
+        rows.append({
+            "rank": index,
+            "board_code": board_code,
+            "sector": sector_name,
+            "change_pct": _safe_num(item.get("f3")),
+            "main_net_inflow_cny": _safe_num(item.get("f62")),
+            "fund_flow_source": "eastmoney_direct",
+            "leaders": leaders,
+        })
+
+    # Fetch top constituents by main net inflow per board in parallel
+    def _fetch_board_leaders(board_code: str, sector_name: str) -> List[Dict[str, Any]]:
+        try:
+            r = requests.get(
+                "https://push2.eastmoney.com/api/qt/clist/get",
+                params={
+                    "pn": 1,
+                    "pz": max_leaders,
+                    "po": 1,
+                    "np": 1,
+                    "fltt": 2,
+                    "invt": 2,
+                    "fid": "f62",
+                    "fs": f"b:{board_code}+f:!50",
+                    "fields": "f12,f14,f2,f3,f62",
+                },
+                headers=headers,
+                timeout=10,
+            )
+            r.raise_for_status()
+            stocks = ((r.json() or {}).get("data") or {}).get("diff") or []
+            out: List[Dict[str, Any]] = []
+            for rank_i, st in enumerate(stocks[:max_leaders], start=1):
+                code = str(st.get("f12") or "").strip()
+                if code.isdigit() and len(code) == 6 and code[0] in {"0", "2", "3", "4", "6", "8"}:
+                    out.append({
+                        "symbol": code,
+                        "name": str(st.get("f14") or code),
+                        "reason": f"{sector_name}板块内资金流排名第 {rank_i}",
+                        "main_net_inflow_cny": _safe_num(st.get("f62")),
+                        "change_pct": _safe_num(st.get("f3")),
+                    })
+            return out
+        except Exception:
+            return []
+
+    if rows:
+        with ThreadPoolExecutor(max_workers=min(6, len(rows))) as pool:
+            futs = {pool.submit(_fetch_board_leaders, row["board_code"], row["sector"]): row for row in rows}
+            for fut in as_completed(futs):
+                row = futs[fut]
+                try:
+                    fetched = fut.result()
+                    if fetched:
+                        row["leaders"] = fetched
+                except Exception:
+                    pass
+    return rows
+
+
+def run_daily_selection_local(max_news: int = 25, max_stocks: int = 12) -> str:
+    """Execute deterministic A-share daily stock selection locally without server or akshare."""
+    _require_init()
+    from core.daily_stock_selector import build_daily_selection, result_to_dict
+    from services.news_sources import RawNewsItem, fetch_all
+    from services.news_sources.domestic_hot_news import enrich_news_items, extract_stock_symbols_from_text
+    from utils.akshare_data import get_history_data
+    from utils.fundamental_data import get_fundamental_snapshot
+    from core.fundamental_model import assess_fundamentals
+    from utils.safe_persistence import atomic_write_json
+
+    try:
+        items = fetch_all(
+            queries=None,
+            domestic=True,
+            max_per_source=max_news,
+            extract_fulltext=False,
+            timeout_sec=25,
+        )
+        enriched = enrich_news_items(items)
+        for idx, item in enumerate(enriched):
+            text = f"{item.title} {item.snippet} {item.text}"
+            extracted = extract_stock_symbols_from_text(text)
+            if extracted:
+                meta = dict(item.raw_meta or {})
+                meta["extracted_symbols"] = extracted
+                enriched[idx] = RawNewsItem(
+                    src_name=item.src_name,
+                    title=item.title,
+                    url=item.url,
+                    snippet=item.snippet,
+                    text=item.text,
+                    published_at=item.published_at,
+                    fetched_at=item.fetched_at,
+                    raw_meta=meta,
+                )
+
+        sector_flows = _fetch_eastmoney_sector_flows_direct(max_sectors=8, max_leaders=5)
+        flow_items: List[RawNewsItem] = []
+        for flow in sector_flows:
+            sector = flow.get("sector")
+            leaders = flow.get("leaders") or []
+            if sector and leaders:
+                flow_items.append(
+                    RawNewsItem(
+                        src_name="sector_fund_flow",
+                        title=f"{sector}板块主力资金净流入靠前",
+                        url="eastmoney://sector_fund_flow",
+                        snippet="大资金流向板块信号",
+                        raw_meta={
+                            "hot_score": max(10_000, abs(_safe_num(flow.get("main_net_inflow_cny"))) / 1000),
+                            "sectors": [{"sector": sector, "leaders": leaders}],
+                        },
+                    )
+                )
+
+        combined_items = [*enriched, *flow_items]
+
+        # Collect unique A-share candidate symbols
+        candidates: List[tuple[str, str, str]] = []
+        seen: set[str] = set()
+        for item in combined_items:
+            for sector in (item.raw_meta or {}).get("sectors", []) or []:
+                sector_name = str(sector.get("sector") or "")
+                for leader in sector.get("leaders", []) or []:
+                    sym = str(leader.get("symbol") or "").strip()
+                    if sym.isdigit() and len(sym) == 6 and sym[0] in {"0", "2", "3", "4", "6", "8"} and sym not in seen:
+                        seen.add(sym)
+                        candidates.append((sym, str(leader.get("name") or sym), sector_name))
+            for ext in (item.raw_meta or {}).get("extracted_symbols", []) or []:
+                sym = str(ext.get("symbol") or "").strip()
+                if sym.isdigit() and len(sym) == 6 and sym[0] in {"0", "2", "3", "4", "6", "8"} and sym not in seen:
+                    seen.add(sym)
+                    candidates.append((sym, str(ext.get("name") or sym), ""))
+
+        # Cap candidates so mobile execution completes promptly
+        candidates = candidates[:32]
+        history: Dict[str, Any] = {}
+        fundamentals: Dict[str, Dict[str, Any]] = {}
+
+        def _load_cand(cand: tuple[str, str, str]):
+            sym, cname, csector = cand
+            df = None
+            fund_info = None
+            try:
+                df = get_history_data(sym, "2y")
+            except Exception:
+                df = None
+            try:
+                fsnap = get_fundamental_snapshot(sym, "a")
+                fa = assess_fundamentals(
+                    symbol=sym, name=cname, sector=csector, market="a", metrics=fsnap.get("metrics") or {}
+                )
+                fund_info = {
+                    "score": fa.score,
+                    "model": fa.model_key,
+                    "reason": f"基本面 {fa.score:.0f}，覆盖度 {fa.coverage:.0%}",
+                }
+            except Exception:
+                fund_info = None
+            return sym, df, fund_info
+
+        if candidates:
+            with ThreadPoolExecutor(max_workers=min(8, len(candidates))) as pool:
+                for sym, df, fund_info in pool.map(_load_cand, candidates):
+                    if df is not None and not df.empty:
+                        history[sym] = df
+                    if fund_info:
+                        fundamentals[sym] = fund_info
+
+        cfg = _load_config_dict()
+        cash_constraint = _safe_num(cfg.get("cash"), -1.0)
+        if cash_constraint < 0:
+            cash_constraint = None
+
+        result = build_daily_selection(
+            combined_items,
+            history,
+            max_stocks=max_stocks,
+            available_cash_cny=cash_constraint,
+            sector_fund_flows=sector_flows,
+            fundamentals_by_symbol=fundamentals,
+        )
+        payload = result_to_dict(result)
+        payload["generated_at"] = datetime.now(_SHANGHAI_TZ).isoformat(timespec="seconds")
+        payload["source_news_count"] = len(enriched)
+        payload["sector_fund_flow_count"] = len(sector_flows)
+        payload["message"] = f"本地选股完成（{len(payload.get('stocks') or [])}只候选）"
+
+        atomic_write_json(_selection_cache_path(), payload)
+        return json.dumps(payload, ensure_ascii=False)
+    except Exception as exc:
+        log.exception("run_daily_selection_local failed: %s", exc)
+        return json.dumps({"stocks": [], "message": f"本地选股失败: {exc}"}, ensure_ascii=False)
+
+
+def fetch_news_local(max_per_source: int = 15) -> str:
+    """Fetch domestic hot news locally and group into WeekendNewsResponse cards."""
+    _require_init()
+    from services.news_sources import fetch_all
+    from services.news_sources.domestic_hot_news import enrich_news_items, summarize_sector_hits
+    from utils.safe_persistence import atomic_write_json
+
+    try:
+        items = fetch_all(
+            queries=None,
+            domestic=True,
+            max_per_source=max_per_source,
+            extract_fulltext=False,
+            timeout_sec=20,
+        )
+        enriched = enrich_news_items(items)
+        summary = summarize_sector_hits(enriched)
+
+        cards: List[Dict[str, Any]] = []
+        for row in summary:
+            sector = str(row.get("sector") or "市场热点")
+            hits = int(row.get("hits") or 1)
+            titles = [str(t) for t in (row.get("titles") or [])[:3]]
+            leaders = [
+                {
+                    "symbol": str(ld.get("symbol") or ""),
+                    "name": str(ld.get("name") or ""),
+                    "code": str(ld.get("symbol") or ""),
+                    "reason": str(ld.get("reason") or f"{sector}龙头"),
+                }
+                for ld in (row.get("leaders") or [])
+            ]
+            cards.append({
+                "title": titles[0] if titles else f"{sector}主线聚焦",
+                "sector": sector,
+                "logic": "；".join(titles) if titles else f"多源快讯聚焦{sector}主题",
+                "heat_score": float(min(100, max(50, hits * 15))),
+                "freshness_score": 90.0,
+                "leaders": leaders,
+                "risk_note": "本地快讯自动聚合，注意短线脉冲分化风险。",
+            })
+
+        if not cards and enriched:
+            for item in enriched[:8]:
+                cards.append({
+                    "title": item.title,
+                    "sector": "综合财经",
+                    "logic": item.snippet or item.title,
+                    "heat_score": 65.0,
+                    "freshness_score": 85.0,
+                    "leaders": [],
+                    "risk_note": "实时新闻直采，请结合个股趋势确认。",
+                })
+
+        payload = {"cards": cards, "source": f"local_domestic_news ({len(enriched)}条)"}
+        atomic_write_json(_news_cache_path(), payload)
+        return json.dumps(payload, ensure_ascii=False)
+    except Exception as exc:
+        log.exception("fetch_news_local failed: %s", exc)
+        return json.dumps({"cards": [], "source": f"error: {exc}"}, ensure_ascii=False)
+
+
+def search_symbol_local(query: str, limit: int = 8) -> str:
+    """Search A-share / HK symbol by code or name via Tencent Smartbox HTTP API."""
+    q = str(query or "").strip()
+    if not q:
+        return json.dumps({"success": True, "results": []}, ensure_ascii=False)
+
+    results: List[Dict[str, Any]] = []
+    try:
+        resp = requests.get(
+            f"https://smartbox.gtimg.cn/s3/?v=2&q={quote(q)}&t=all",
+            headers={"User-Agent": "Mozilla/5.0"},
+            timeout=10,
+        )
+        text = resp.text or ""
+        if 'v_hint="' in text:
+            body = text.split('v_hint="', 1)[1].rsplit('"', 1)[0]
+            # Decode unicode escapes like \u8d35\u5dde\u8305\u53f0
+            try:
+                body = body.encode("utf-8").decode("unicode_escape")
+            except Exception:
+                pass
+            for entry in body.split("^"):
+                parts = entry.split("~")
+                if len(parts) < 5:
+                    continue
+                mkt_prefix, code, name, _pinyin, kind = parts[0], parts[1], parts[2], parts[3], parts[4]
+                if mkt_prefix in {"sh", "sz", "bj"} and code.isdigit() and len(code) == 6:
+                    results.append({"symbol": code, "shortname": name, "market": "a", "kind": kind})
+                elif mkt_prefix == "hk" and code.isdigit():
+                    results.append({"symbol": code.zfill(5), "shortname": name, "market": "hk", "kind": kind})
+                if len(results) >= limit:
+                    break
+    except Exception as exc:
+        log.warning("Tencent smartbox search failed: %s", exc)
+
+    # Fallback: if user typed exact 5 or 6 digit code
+    if not results and q.isdigit() and len(q) in {5, 6}:
+        mkt = "hk" if len(q) == 5 else "a"
+        results.append({"symbol": q, "shortname": q, "market": mkt, "kind": "DIRECT"})
+
+    return json.dumps({"success": True, "results": results}, ensure_ascii=False)
+
+
+def add_to_watchlist_local(symbol: str, name: str, sector: str = "", market: str = "") -> str:
+    _require_init()
+    norm_sym, norm_mkt = _normalize_symbol_market(symbol, market)
+    cfg = _load_config_dict()
+    ledger = _open_ledger()
+    try:
+        ledger.ensure_initialized(cfg)
+        added = ledger.add_holding(
+            account="real",
+            symbol=norm_sym,
+            name=name or norm_sym,
+            market=norm_mkt,
+            sector=sector,
+            industry=sector,
+            units=0.0,
+            cost=0.0,
+            min_lot_size=200 if norm_sym.startswith("688") else 100,
+        )
+        msg = f"已加入关注列表: {name or norm_sym}" if added else "已在持仓或关注列表"
+        return json.dumps({"success": True, "message": msg, "added": added}, ensure_ascii=False)
+    except Exception as exc:
+        return json.dumps({"success": False, "error": str(exc)}, ensure_ascii=False)
+    finally:
+        ledger.close()
+
+
+def delete_from_watchlist_local(symbol: str) -> str:
+    _require_init()
+    norm_sym, _ = _normalize_symbol_market(symbol)
+    cfg = _load_config_dict()
+    ledger = _open_ledger()
+    try:
+        ledger.ensure_initialized(cfg)
+        deleted = ledger.delete_holding("real", norm_sym)
+        if not deleted:
+            # Also clean from config directly if not in ledger
+            cfg["watchlist"] = [
+                w for w in (cfg.get("watchlist") or []) if str(w.get("symbol") or "").upper() != norm_sym
+            ]
+            _save_config_dict(cfg)
+        return json.dumps({"success": True, "message": "已删除关注"}, ensure_ascii=False)
+    except Exception as exc:
+        return json.dumps({"success": False, "error": str(exc)}, ensure_ascii=False)
+    finally:
+        ledger.close()
+
+
+def update_holding_local(symbol: str, units: float, avg_cost: float, is_tracking_only: bool) -> str:
+    _require_init()
+    norm_sym, norm_mkt = _normalize_symbol_market(symbol)
+    cfg = _load_config_dict()
+    ledger = _open_ledger()
+    try:
+        ledger.ensure_initialized(cfg)
+        ok = ledger.update_holding(
+            account="real",
+            symbol=norm_sym,
+            units=0.0 if is_tracking_only else float(units),
+            cost=0.0 if is_tracking_only else float(avg_cost),
+            is_tracking_only=bool(is_tracking_only),
+        )
+        if not ok:
+            ledger.add_holding(
+                account="real",
+                symbol=norm_sym,
+                name=norm_sym,
+                market=norm_mkt,
+                sector="",
+                industry="",
+                units=0.0 if is_tracking_only else float(units),
+                cost=0.0 if is_tracking_only else float(avg_cost),
+            )
+        return json.dumps({"success": True, "message": "持仓数据更新成功"}, ensure_ascii=False)
+    except Exception as exc:
+        return json.dumps({"success": False, "error": str(exc)}, ensure_ascii=False)
+    finally:
+        ledger.close()
+
+
+def execute_trade_local(symbol: str, direction: str, units: float, price: float, note: str = "") -> str:
+    _require_init()
+    norm_sym, _ = _normalize_symbol_market(symbol)
+    cfg = _load_config_dict()
+    ledger = _open_ledger()
+    try:
+        ledger.ensure_initialized(cfg)
+        trade = ledger.apply_user_trade(
+            symbol=norm_sym,
+            direction=direction.upper(),
+            units=float(units),
+            price=float(price),
+            note=note or "android_local_exec",
+        )
+        return json.dumps(
+            {"success": True, "message": "本地记账成功", "trade": trade.__dict__},
+            ensure_ascii=False,
+        )
+    except Exception as exc:
+        return json.dumps({"success": False, "error": str(exc)}, ensure_ascii=False)
+    finally:
+        ledger.close()
+
+
+def correct_cash_local(cash: float, t2_pending_cash: Optional[float] = None) -> str:
+    _require_init()
+    cfg = _load_config_dict()
+    ledger = _open_ledger()
+    try:
+        ledger.ensure_initialized(cfg)
+        ledger.correct_cash(
+            account="real",
+            cash=float(cash),
+            t2_pending=float(t2_pending_cash) if t2_pending_cash is not None else None,
+        )
+        return json.dumps({"success": True, "message": "可用现金/待交收现金修正成功"}, ensure_ascii=False)
+    except Exception as exc:
+        return json.dumps({"success": False, "error": str(exc)}, ensure_ascii=False)
+    finally:
+        ledger.close()
+
+
+def import_config_local(json_str: str) -> str:
+    _require_init()
+    try:
+        cfg = json.loads(json_str)
+        if not isinstance(cfg, dict):
+            raise ValueError("配置必须是 JSON 对象")
+        _save_config_dict(cfg)
+        ledger = _open_ledger()
+        try:
+            ledger.initialize_from_monitor_config(cfg, reset=True)
+        finally:
+            ledger.close()
+        return json.dumps({"success": True, "message": "本地配置导入并同步账本成功"}, ensure_ascii=False)
+    except Exception as exc:
+        return json.dumps({"success": False, "error": str(exc)}, ensure_ascii=False)
+
+
+def export_config_local() -> str:
+    _require_init()
+    cfg = _load_config_dict()
+    return json.dumps(cfg, ensure_ascii=False, indent=2)
+
+
+def clear_cache_local(retention_months: int = 2) -> str:
+    _require_init()
+    assert _DATA_DIR is not None
+    try:
+        from db.market_store import MarketStore
+
+        cutoff = (datetime.now() - timedelta(days=max(1, int(retention_months)) * 30)).strftime("%Y-%m-%d")
+        store = MarketStore()
+        try:
+            with store._lock:
+                cur = store.conn.execute("DELETE FROM daily_prices WHERE date < ?", (cutoff,))
+                deleted_rows = cur.rowcount
+                store.conn.commit()
+        finally:
+            store.close()
+
+        return json.dumps(
+            {"ok": True, "message": f"本地缓存清理完成，已移除 {deleted_rows} 条过期行情记录"},
+            ensure_ascii=False,
+        )
+    except Exception as exc:
+        return json.dumps({"ok": False, "message": f"清理失败: {exc}"}, ensure_ascii=False)

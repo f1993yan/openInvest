@@ -61,8 +61,8 @@ object DynamicIslandManager {
         currentText = "自动更新与评估已激活"
         currentItems.clear()
         currentItems.add("• 策略匹配: 开启自动信号捕捉")
-        currentItems.add("• 数据流速: 每 30s 评估 A 股持仓")
-        currentItems.add("• 系统核心: Chaquopy 引擎正常工作")
+        currentItems.add("• 价格更新: 每 3 分钟本地刷新标的")
+        currentItems.add("• 定时选股: 每日 12:00 / 15:00 本地执行")
 
         if (!isAppInForeground) {
             showOverlay(ctx)

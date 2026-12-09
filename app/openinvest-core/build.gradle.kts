@@ -16,6 +16,8 @@ chaquopy {
             install("requests")
             install("python-frontmatter")
             install("portalocker")
+            install("pyyaml")
+            install("tzdata")
         }
     }
 }
@@ -49,20 +51,47 @@ val appProjectDir = projectDir
 tasks.register("copyPythonSources") {
     val srcDir = projectRootDir.parentFile
     val destDir = File(appProjectDir, "src/main/python")
-    
-    inputs.files(listOf("core", "utils", "agents", "db", "jobs").map { File(srcDir, it) })
+    val androidPythonDir = File(appProjectDir, "src/main/python_android")
+    val packageDirs = listOf("core", "utils", "agents", "db", "jobs", "services")
+
+    inputs.files(packageDirs.map { File(srcDir, it) } + listOf(androidPythonDir))
     outputs.dir(destDir)
 
     doLast {
         destDir.deleteRecursively()
         destDir.mkdirs()
-        
-        val dirsToCopy = listOf("core", "utils", "agents", "db", "jobs")
-        dirsToCopy.forEach { dirName ->
+
+        val excludedDirs = setOf("__pycache__", ".pytest_cache", "cache_data")
+        val excludedExts = setOf("pyc", "pyo", "db", "db-wal", "db-shm", "sqlite", "log", "lock")
+
+        packageDirs.forEach { dirName ->
             val fromDir = File(srcDir, dirName)
             if (fromDir.exists()) {
-                fromDir.copyRecursively(File(destDir, dirName), overwrite = true)
+                val targetDir = File(destDir, dirName)
+                fromDir.walkTopDown()
+                    .onEnter { dir -> dir.name !in excludedDirs }
+                    .forEach { file ->
+                        val rel = file.relativeTo(fromDir)
+                        val relPath = rel.path.replace('\\', '/')
+                        if (relPath == "market_monitor_config.json" ||
+                            relPath == "crawler_settings.json" ||
+                            file.extension.lowercase() in excludedExts
+                        ) {
+                            return@forEach
+                        }
+                        val outFile = File(targetDir, rel.path)
+                        if (file.isDirectory) {
+                            outFile.mkdirs()
+                        } else {
+                            outFile.parentFile?.mkdirs()
+                            file.copyTo(outFile, overwrite = true)
+                        }
+                    }
             }
+        }
+
+        if (androidPythonDir.exists()) {
+            androidPythonDir.copyRecursively(destDir, overwrite = true)
         }
     }
 }

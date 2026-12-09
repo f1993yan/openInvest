@@ -22,7 +22,8 @@ import com.f1993yan.openInvest.network.HoldingRow
 import com.f1993yan.openInvest.ui.theme.*
 
 @Composable
-fun BehavioralFactorTargetBar(rows: List<HoldingRow>, onSelect: (HoldingRow) -> Unit) {
+@Suppress("UNUSED_PARAMETER")
+fun BehavioralFactorTargetBar(rows: List<HoldingRow>, onSelect: (HoldingRow) -> Unit = {}) {
     val targets = rows
         .filter { it.behavioral_factor?.selected == true }
         .sortedByDescending { it.behavioral_factor?.target_weight_pct ?: 0.0 }
@@ -62,7 +63,6 @@ fun BehavioralFactorTargetBar(rows: List<HoldingRow>, onSelect: (HoldingRow) -> 
                     modifier = Modifier
                         .clip(RoundedCornerShape(6.dp))
                         .background(Color(0xFFE7F6ED))
-                        .clickable { onSelect(row) }
                         .padding(horizontal = 9.dp, vertical = 5.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
@@ -88,7 +88,8 @@ fun BehavioralFactorTargetBar(rows: List<HoldingRow>, onSelect: (HoldingRow) -> 
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-fun StockCard(row: HoldingRow, onClick: () -> Unit, onLongClick: (() -> Unit)? = null) {
+@Suppress("UNUSED_PARAMETER")
+fun StockCard(row: HoldingRow, onClick: () -> Unit = {}, onLongClick: (() -> Unit)? = null) {
     val isActionRequired = row.state == "action_required"
     val isBuy = (row.operation?.verdict ?: "HOLD").uppercase() in listOf("BUY", "ACCUMULATE")
     val isSell = (row.operation?.verdict ?: "HOLD").uppercase() in listOf("SELL", "TRIM", "EXIT")
@@ -117,8 +118,7 @@ fun StockCard(row: HoldingRow, onClick: () -> Unit, onLongClick: (() -> Unit)? =
             .fillMaxWidth()
             .shake(isActionRequired)
             .combinedClickable(
-                onClick = onClick,
-                onDoubleClick = onClick,
+                onClick = {},
                 onLongClick = onLongClick
             ),
         shape = RoundedCornerShape(12.dp),

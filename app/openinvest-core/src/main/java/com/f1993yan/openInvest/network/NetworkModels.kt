@@ -36,7 +36,7 @@ data class HoldingRow(
     val hk_spatio_factor: HkSpatioFactor? = null,
     val error: String? = null,
     val success: Boolean = true,
-    var _is_resolving: Boolean = false // Client side flag
+    var _is_resolving: Boolean = false
 )
 
 data class HoldingRowPrice(
@@ -143,7 +143,8 @@ data class HkSpatioFactor(
 // Daily Stock Selection Models
 data class DailySelectionResponse(
     val stocks: List<SelectionStock>? = null,
-    val message: String? = null
+    val message: String? = null,
+    val generated_at: String? = null
 )
 
 data class SelectionStock(
@@ -169,7 +170,7 @@ data class EntryPlan(
     val note: String?
 )
 
-// Weekend News Models
+// Weekend / Local News Models
 data class WeekendNewsResponse(
     val cards: List<NewsCard>?,
     val source: String?
@@ -192,19 +193,34 @@ data class NewsLeader(
     val reason: String?
 )
 
-// Committee API Models
-data class CommitteeRunRequest(
-    val symbols: List<String> = emptyList(),
-    val max_debate_rounds: Int = 4,
-    val decision_mode: String = "algorithm_only",
-    val note: String = "android_client_trigger"
+// Local Engine & Committee Models
+data class AlertTrigger(
+    val side: String? = null,
+    val kind: String? = null,
+    val level: Double? = null,
+    val price: Double? = null
 )
 
-data class CommitteeRunResponse(
-    val task_id: String,
-    val status: String,
-    val started_at: String,
-    val poll_url: String
+data class ConfirmedAlert(
+    val symbol: String = "",
+    val name: String = "",
+    val current_price: Double = 0.0,
+    val triggers: List<AlertTrigger>? = null,
+    val matched_sides: List<String>? = null
+)
+
+data class LocalRefreshResult(
+    val success: Boolean = false,
+    val snapshot: SnapshotResponse? = null,
+    val confirmed_alerts: List<ConfirmedAlert>? = null,
+    val error: String? = null
+)
+
+data class SymbolSearchItem(
+    val symbol: String = "",
+    val shortname: String? = null,
+    val market: String = "a",
+    val kind: String? = null
 )
 
 data class CommitteeStatusResponse(
@@ -215,11 +231,11 @@ data class CommitteeStatusResponse(
     val ended_at: String?,
     val error: String?,
     val progress: Double?,
-    val output: String?, // HTML or plain text log of debate
+    val output: String?,
     val verdict: String?,
     val symbols: List<String>?,
     val debate_summary: String?,
-    val final_verdicts: Map<String, Any>?, // Symbol to verdict details
+    val final_verdicts: Map<String, Any>?,
     val events: List<Map<String, Any>>?,
     val result: Map<String, Any>?,
     var rawJsonResult: String? = null
@@ -228,10 +244,4 @@ data class CommitteeStatusResponse(
 data class ConfigResponse(
     val ok: Boolean,
     val message: String
-)
-
-data class CrawlerSettings(
-    val frequency_minutes: Int,
-    val target_refresh_enabled: Boolean,
-    val news_refresh_enabled: Boolean
 )
