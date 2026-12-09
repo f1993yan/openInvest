@@ -1875,12 +1875,14 @@ async def get_hk_spatio_assessment_api(symbol: str):
 
 
 @app.get("/api/stock/macro")
-async def get_macro_snapshot_api():
-    """获取宏观行情数据快照，供手机端本地分析"""
+async def get_macro_snapshot_api(as_of_date: Optional[str] = None):
+    """不传日期为实时；传 YYYY-MM-DD 只返回上海时间该日开始前可知的数据。"""
     try:
         from utils.akshare_data import get_macro_snapshot
-        snap = get_macro_snapshot()
+        snap = get_macro_snapshot(as_of_date=as_of_date)
         return {"success": True, "macro_data": snap}
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail="as_of_date must be YYYY-MM-DD") from e
     except Exception as e:
         return {"success": False, "error": str(e)}
 

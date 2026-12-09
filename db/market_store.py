@@ -69,6 +69,10 @@ class MarketStore:
                 symbol TEXT, date TEXT, key TEXT, value REAL,
                 PRIMARY KEY (symbol, date, key)
             )""")
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS macro_observations (
+                observed_at TEXT PRIMARY KEY, cn_10y_bond REAL, usdcny REAL, north_flow REAL
+            )""")
         self.conn.commit()
         # 兼容迁移：给老库的 daily_prices 补 high/low/volume 列
         self._migrate_ohlcv_columns()
@@ -115,6 +119,32 @@ class MarketStore:
             cursor.execute("SELECT close FROM daily_prices WHERE symbol = ? ORDER BY date DESC LIMIT 1", (symbol,))
             row = cursor.fetchone()
             return row[0] if row else None
+
+    def record_macro_observation(self, observed_at, snapshot):
+        """Record when the live responses were actually available (Shanghai time)."""
+        values = tuple(snapshot.get(k) for k in ("cn_10y_bond", "usdcny", "north_flow"))
+        if any(v is not None for v in values):
+            with self._lock, self.conn:
+                self.conn.execute(
+                    "INSERT OR IGNORE INTO macro_observations VALUES (?, ?, ?, ?)",
+                    (observed_at, *values),
+                )
+
+    def get_macro_before(self, day):
+        """Only observations and completed index sessions strictly before ISO day."""
+        with self._lock:
+            observation = self.conn.execute(
+                """SELECT observed_at, cn_10y_bond, usdcny, north_flow FROM macro_observations
+                   WHERE observed_at < ? ORDER BY observed_at DESC LIMIT 1""", (day,),
+            ).fetchone()
+            # The AkShare route explicitly maps this bare symbol to sh000001.
+            # Do not mix in bare 000001 prices from other stock feeds.
+            closes = self.conn.execute(
+                """SELECT date, close FROM daily_prices
+                   WHERE symbol = '000001' AND source = 'akshare' AND date < ?
+                   ORDER BY date DESC LIMIT 2""", (day,),
+            ).fetchall()
+        return observation, closes
 
     def get_latest_date(self, symbol):
         """该 symbol DB 里最新的日期字符串 (YYYY-MM-DD)，没记录返回 None。

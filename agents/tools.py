@@ -184,9 +184,9 @@ def _impl_analyze_multi_timeframe(symbol: str, label: Optional[str] = None) -> s
     return analyze_multi_timeframe(df, label or symbol)
 
 
-def _impl_get_macro_snapshot() -> Dict[str, Any]:
+def _impl_get_macro_snapshot(*, as_of_date: Optional[str] = None) -> Dict[str, Any]:
     from utils.akshare_data import get_macro_snapshot as _ak_macro
-    return _ak_macro()
+    return _ak_macro(as_of_date=as_of_date)
 
 
 def _impl_query_dreaming_insights(asset_symbol: str, top_k: int = 3) -> List[Dict[str, Any]]:

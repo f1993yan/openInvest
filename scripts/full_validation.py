@@ -185,6 +185,9 @@ def _pin_to_date_and_isolate(decision_date: str):
 
     with ExitStack() as stack:
         # 1. 行情/技术/macro 钉到 D
+        stack.enter_context(patch.dict(tools.TOOL_IMPL, {
+            "get_macro_snapshot": lambda: tools._impl_get_macro_snapshot(as_of_date=decision_date),
+        }))
         stack.enter_context(patch.object(ef, "get_history_data", patched_get_history))
         # 1b. 概率表 + 买回点参考钉到 D（look-ahead 修复：闭卷段不从概率表后门看未来）
         stack.enter_context(patch.object(ms.MarketStore, "get_history_df", patched_get_history_df))

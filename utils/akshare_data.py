@@ -16,7 +16,8 @@ from __future__ import annotations
 
 import logging
 import os
-from datetime import datetime, timedelta
+import sqlite3
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Dict, Optional
 
 import numpy as np
@@ -602,7 +603,40 @@ def get_history_data(
 
 _MACRO_CACHE: dict = {}
 
+
+def _empty_macro(as_of: str) -> dict:
+    return {"as_of": as_of, "cn_10y_bond": None, "usdcny": None, "north_flow": None,
+            "sh_index": None, "sh_index_change_pct": None}
+
+
+def _empty_historical_macro(day: str) -> dict:
+    return {**_empty_macro(day), "mode": "historical", "observed_at": None, "sh_index_date": None}
+
+
+def _historical_macro(day: str) -> dict:
+    out = _empty_historical_macro(day)
+    try:
+        observation, closes = _STORE.get_macro_before(day)
+    except sqlite3.Error as e:
+        log.warning("无法读取历史宏观记录 %s: %s", day, e)
+        return out
+    if observation:
+        out["observed_at"], out["cn_10y_bond"], out["usdcny"], out["north_flow"] = observation
+    if closes:
+        session, close = closes[0]
+        if close is not None and np.isfinite(close) and close > 0:
+            out.update(sh_index_date=session, sh_index=round(close, 2))
+            prev = closes[1][1] if len(closes) > 1 else None
+            if prev is not None and np.isfinite(prev) and prev > 0:
+                out["sh_index_change_pct"] = round((close / prev - 1) * 100, 2)
+    return out
+
+
 def get_macro_snapshot(as_of_date: Optional[str] = None) -> dict:
+    """Without a date return live data; YYYY-MM-DD means before that day in Shanghai."""
+    historical = as_of_date is not None
+    if historical and date.fromisoformat(as_of_date).isoformat() != as_of_date:
+        raise ValueError("as_of_date must be YYYY-MM-DD")
     if RUNNING_ON_PHONE:
         import requests
         try:
@@ -611,29 +645,29 @@ def get_macro_snapshot(as_of_date: Optional[str] = None) -> dict:
                 raise ValueError("INVEST_SERVER_IP environment variable is not set")
             server_port = os.getenv("INVEST_SERVER_PORT", "8765")
             url = f"http://{server_ip}:{server_port}/api/stock/macro"
-            resp = requests.get(url, timeout=15)
+            resp = requests.get(url, params={"as_of_date": as_of_date} if historical else None, timeout=15)
             if resp.status_code == 200:
                 res = resp.json()
                 if res.get("success") and isinstance(res.get("macro_data"), dict):
-                    return res["macro_data"]
-            log.warning(f"Phone fetch macro snapshot failed: {resp.text if resp else 'No response'}")
+                    snap = res["macro_data"]
+                    if not historical or (snap.get("mode") == "historical" and snap.get("as_of") == as_of_date):
+                        return snap
+            log.warning("Phone macro snapshot unavailable or not for the requested date")
         except Exception as e:
             log.error(f"Phone fetch macro snapshot error: {e}")
-        return {
-            "as_of": as_of_date if as_of_date else datetime.now().isoformat(timespec="seconds"),
-            "cn_10y_bond": None,
-            "usdcny": None,
-            "sh_index": None,
-            "sh_index_change_pct": None,
-            "north_flow": None
-        }
+        if historical:
+            return _empty_historical_macro(as_of_date)
+        return _empty_macro(datetime.now().isoformat(timespec="seconds"))
+
+    if historical:
+        return _historical_macro(as_of_date)
 
     # 5 分钟缓存：同一轮监控里 17 只股票不用每只都拉一遍国债+北向（耗时 16s×17）
     global _MACRO_CACHE
     now = datetime.now()
-    if not as_of_date and _MACRO_CACHE and (now - _MACRO_CACHE["_ts"]).total_seconds() < 300:
+    if _MACRO_CACHE and (now - _MACRO_CACHE["_ts"]).total_seconds() < 300:
         return {k: v for k, v in _MACRO_CACHE.items() if k != "_ts"}
-    out: dict = {"as_of": as_of_date if as_of_date else now.isoformat(timespec="seconds")}
+    out = _empty_macro(now.isoformat(timespec="seconds"))
 
     # 1. 中国10年期国债收益率
     try:
@@ -723,6 +757,12 @@ def get_macro_snapshot(as_of_date: Optional[str] = None) -> dict:
         return res
 
     out = _sanitize(out)
+    # Timestamp after all fetches, so a request spanning midnight cannot be backdated.
+    observed_at = datetime.now(timezone(timedelta(hours=8))).isoformat(timespec="microseconds")
+    try:
+        _STORE.record_macro_observation(observed_at, out)
+    except Exception as e:
+        log.warning("未能归档宏观观测；实时结果仍可用: %s", e)
     _MACRO_CACHE = {**out, "_ts": now}
     return out
 

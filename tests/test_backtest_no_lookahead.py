@@ -99,29 +99,25 @@ def test_capture_macro_context_uses_decision_date(monkeypatch):
     import utils.market_data_provider as prov
 
     calls = []
-    fake_df = pd.DataFrame(
-        {"Close": [17.5]},
-        index=pd.to_datetime(["2024-05-01"]),
-    )
+    def spy_snapshot(*, as_of_date):
+        calls.append(as_of_date)
+        return {"observed_at": "2024-04-30T18:00:00+08:00", "sh_index_date": "2024-04-30"}
 
-    def spy_get_history(symbol, period="2y", as_of_date=None):
-        calls.append({"symbol": symbol, "as_of_date": as_of_date})
-        return fake_df.copy()
-
-    monkeypatch.setattr(prov, "get_history_data", spy_get_history)
+    monkeypatch.setattr(prov, "get_macro_snapshot", spy_snapshot)
 
     snapshot = cm._capture_macro_context(as_of_date="2024-05-01")
 
     assert snapshot["captured_at"] == "2024-05-01"
-    assert calls
-    assert all(c["as_of_date"] == "2024-05-01" for c in calls)
+    assert calls == ["2024-05-01"]
+    assert snapshot["macro_observed_at"] == "2024-04-30T18:00:00+08:00"
+    assert snapshot["sh_index_date"] == "2024-04-30"
 
 
 def test_capture_macro_context_live_mode_uses_now(monkeypatch):
     import core.committee as cm
     import utils.market_data_provider as prov
 
-    monkeypatch.setattr(prov, "get_history_data", lambda *a, **kw: pd.DataFrame())
+    monkeypatch.setattr(prov, "get_macro_snapshot", lambda *, as_of_date: {})
 
     snapshot = cm._capture_macro_context()
 
