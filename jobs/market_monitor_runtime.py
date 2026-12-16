@@ -439,6 +439,7 @@ def run_monitor_round():
     use_portfolio = portfolio_enabled(config)
     portfolio_errors = {}
     if use_portfolio:
+        exits = set()
         for account in ("real", "committee"):
             try:
                 if ledger is None:
@@ -448,20 +449,20 @@ def run_monitor_round():
                 missing = [h["symbol"] for h in account_holdings if _safe_num(h.get("units")) > 0 and h["symbol"] not in prices]
                 if missing:
                     prices.update(fetch_sina_prices(missing))
-                prepare_account_plan(account=account, holdings=account_holdings,
+                plan = prepare_account_plan(account=account, holdings=account_holdings,
                     trades=ledger.list_trades(account, limit=100000),
                     cash=account_summary.get("cash_cny", 0),
                     pending_cash=account_summary.get("t2_pending_cash_cny", 0),
                     prices=prices, factors=behavioral_factors,
                     trading_mode=config.get("trading_mode", DEFAULT_TRADING_MODE))
+                exits.update(s for s, o in (plan or {}).get("orders", {}).items()
+                             if not o.get("selected") and o.get("remaining_units", 0) < 0)
             except Exception as exc:
                 log.warning("A股组合计划暂停 %s: %s", account, type(exc).__name__)
                 portfolio_errors[account] = {"model": "ashare_transaction_cost_regularized_v1",
                     "verdict": "WAIT", "units": 0, "alloc_cny": 0, "reason": "portfolio_plan_unavailable"}
         # Release existing positions before using their actual cash for entries.
-        all_stocks = sorted(all_stocks, key=lambda s: (
-            0 if is_ashare(s)
-            and not (behavioral_factors.get(s["symbol"]) or {}).get("selected") else 1))
+        all_stocks = sorted(all_stocks, key=lambda s: s["symbol"] not in exits)
     price_sentinel: Dict[str, Dict[str, Any]] = {}
     try:
         from jobs.market_price_sentinel import IntradayPriceSentinel
@@ -882,9 +883,9 @@ def run_monitor_round():
 def main():
     """主入口：循环执行监控"""
     log.info("=== OpenInvest 盘中监控启动 ===")
-    from services.ashare_allocation import enabled
+    from services.ashare_allocation import MEMBERSHIP_POLICY, enabled
     from core.transaction_cost_portfolio import MODEL_KEY
-    log.info("A股仓位引擎: %s", MODEL_KEY if enabled() else "legacy")
+    log.info("A股仓位引擎: %s", f"{MODEL_KEY} / {MEMBERSHIP_POLICY}" if enabled() else "legacy")
     log.info(f"交易时间: {TRADING_START}-{LUNCH_START}, {LUNCH_END}-{TRADING_END}, 间隔: {INTERVAL_MINUTES}分钟")
     from jobs.market_monitor_common import load_crawler_settings
     news_interval = max(1, int(load_crawler_settings().get("news_frequency_minutes", 10)))

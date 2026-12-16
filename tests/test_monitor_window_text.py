@@ -169,6 +169,17 @@ def test_behavioral_factor_target_badge_is_not_described_as_holding():
     assert _behavioral_factor_badge({"behavioral_factor": {"selected": False}}) == ""
 
 
+def test_retained_stock_badge_is_not_a_new_top_four_pick():
+    from core.transaction_cost_portfolio import MODEL_KEY
+    retained = {"behavioral_factor": {"selected": False}, "portfolio_optimizer": {
+        "model": MODEL_KEY, "selected": True, "retention_rank": 7, "target_weight_pct": 21}}
+    waiting = {"behavioral_factor": {"selected": True}, "portfolio_optimizer": {
+        "model": MODEL_KEY, "selected": False, "retention_rank": 4, "target_weight_pct": 0}}
+    assert _behavioral_factor_badge(retained) == "第7名保留 目标21.0%"
+    assert _behavioral_factor_badge(waiting) == "因子前四 未入组合"
+    assert _behavioral_factor_targets([retained, waiting]) == [waiting]
+
+
 def test_behavioral_factor_targets_are_sorted_by_model_target_weight():
     rows = [
         {"symbol": "600396", "behavioral_factor": {"selected": True, "target_weight_pct": 20.0}},

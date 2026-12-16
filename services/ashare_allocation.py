@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Callable
 from zoneinfo import ZoneInfo
 
+from core.ashare_behavioral_factor import ENTRY_COUNT, RETENTION_LIMIT
 from core.transaction_cost_portfolio import (
     MODEL_KEY, PARAMETERS, historical_covariance, optimize_transaction_cost_portfolio,
 )
@@ -20,6 +21,7 @@ from utils.safe_persistence import atomic_write_json
 
 ROOT = Path(__file__).resolve().parents[1]
 STATE_PATH = ROOT / "data" / "ashare_allocation_state.json"
+MEMBERSHIP_POLICY = "fixed_top7_v1"
 TZ = ZoneInfo("Asia/Shanghai")
 log = logging.getLogger(__name__)
 
@@ -84,7 +86,29 @@ def _revision(factors: dict, session: str, mode: str) -> str:
     target = {s: [_number(f.get("target_weight_pct")), str(f.get("target_revision") or "")]
               for s, f in sorted(factors.items()) if f.get("selected")}
     week = datetime.fromisoformat(session).isocalendar()[:2]
-    return hashlib.sha256(json.dumps([MODEL_KEY, list(week), mode, target], sort_keys=True).encode()).hexdigest()[:24]
+    key = [MODEL_KEY, list(week), mode, target]
+    first = next(iter(factors.values()), {})
+    if "active_eligible_top7" in first:
+        key.extend([MEMBERSHIP_POLICY, first["target_revision"], first["active_eligible_top7"]])
+    return hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()[:24]
+
+
+def _retention_ranking(factors, selected, trusted):
+    if not any("active_eligible_top7" in f for f in factors.values()):
+        return None  # Legacy snapshot: never infer the frozen ranks from live scores.
+    ranking = next(iter(factors.values())).get("active_eligible_top7")
+    if (not trusted or not isinstance(ranking, list) or len(ranking) > RETENTION_LIMIT
+            or any(not isinstance(s, str) or s not in factors for s in ranking)
+            or len(set(ranking)) != len(ranking) or set(ranking[:ENTRY_COUNT]) != selected
+            or any(f.get("active_eligible_top7") != ranking for f in factors.values())):
+        raise ValueError("inconsistent_retention_ranking")
+    return ranking
+
+
+def _account_members(ranking, held):
+    incumbents = [s for s in ranking[:RETENTION_LIMIT] if s in held]
+    entrants = [s for s in ranking[:ENTRY_COUNT] if s not in held]
+    return set((incumbents + entrants)[:ENTRY_COUNT])
 
 
 def _confirmed_membership(factors, selected):
@@ -157,7 +181,6 @@ def prepare_account_plan(
     moment = _local(now)
     completed, session, _ = _clock(moment)
     mode = normalize_trading_mode(trading_mode)
-    revision = _revision(factors, session, mode)
     path = Path(state_path)
     path.parent.mkdir(parents=True, exist_ok=True)
     with portalocker.Lock(str(path)+".lock", timeout=30):
@@ -167,6 +190,10 @@ def prepare_account_plan(
         trusted = _confirmed_membership(factors, selected)
         if any("active_target_members" in f for f in factors.values()) and not trusted:
             raise ValueError("inconsistent_target_membership")
+        ranking = _retention_ranking(factors, selected, trusted)
+        revision = _revision(factors, session, mode)
+        positions = {str(h["symbol"]).upper(): h for h in holdings}
+        held_symbols = {s for s, h in positions.items() if is_ashare(h) and _number(h.get("units")) > 0}
         resuming = previous.get("revision") == revision
         if resuming:
             previous = reconcile_plan(previous, trades, holdings)
@@ -174,16 +201,19 @@ def prepare_account_plan(
                 state["accounts"][account] = previous
                 atomic_write_json(path, state)
                 return previous
+        if ranking is not None:
+            # Recover an exit-only plan with the original slots, never today's inventory.
+            selected = ({s for s, o in previous["orders"].items() if o["selected"]}
+                        if resuming else _account_members(ranking, held_symbols))
         risk_error = ""
         if (not factors or not any(not f.get("low_confidence", True) for f in factors.values())
                 or any(factors[s].get("low_confidence", True) for s in selected)):
             if not trusted:
                 raise ValueError("factor_unavailable_for_portfolio")
             risk_error = "factor_unavailable_for_portfolio"
-        if len(selected) > 4:
+        if len(selected) > ENTRY_COUNT:
             raise ValueError("invalid_top4_membership")
-        positions = {str(h["symbol"]).upper(): h for h in holdings}
-        symbols = sorted(selected | {s for s, h in positions.items() if is_ashare(h) and _number(h.get("units")) > 0})
+        symbols = sorted(selected | held_symbols)
         used_prices = {}
         for s, h in positions.items():
             if _number(h.get("units")) <= 0:
@@ -231,12 +261,16 @@ def prepare_account_plan(
                 selected=selected, expected_returns_pct={s: _number(f.get("expected_return_pct")) for s, f in factors.items()},
                 covariance=covariance, budget_fraction=budget, fixed_weight=1-budget, cash_reserve=reserve)
         orders = {}
+        exit_reason = "outside_retention_exit" if ranking is not None else "outside_top4_exit"
         for s in symbols:
             held = _number(positions.get(s, {}).get("units"))
             weight = result["weights"].get(s, 0)
             target = math.floor(total*weight/used_prices[s]/100)*100
             if risk_error and s in selected:
                 target = held
+            if ranking is not None and s in selected and s not in ranking[:ENTRY_COUNT] and held <= 0:
+                # A sale during risk-data recovery cannot create a new rank 5-7 entry.
+                target = weight = 0
             if s.startswith("688") and held <= 0 and target < 200:
                 target = 0
             remaining = target-held
@@ -244,7 +278,7 @@ def prepare_account_plan(
                 remaining = -math.floor(abs(remaining)/100)*100
             orders[s] = {"initial_units": held, "target_units": target, "remaining_units": remaining,
                          "target_weight_pct": weight*100, "selected": s in selected,
-                         "reason": "outside_top4_exit" if s not in selected else
+                         "reason": exit_reason if s not in selected else
                                    "risk_data_unavailable" if risk_error else "cost_regularized_rebalance"}
             if resuming and s not in selected and s in previous.get("orders", {}):
                 # A partial fill or manual cancellation survives both a retry and recovery.
@@ -256,6 +290,8 @@ def prepare_account_plan(
                 "trade_cursor": max((int(t.get("id", 0)) for t in trades), default=0),
                 "observed_units": {s: _number(h.get("units")) for s, h in positions.items()},
                 "orders": orders, "solver": result, "exit_only": bool(risk_error)}
+        if ranking is not None:
+            plan.update(membership_policy=MEMBERSHIP_POLICY, eligible_top7=ranking)
         state["model"] = MODEL_KEY
         state["accounts"][account] = plan
         atomic_write_json(path, state)
@@ -312,7 +348,12 @@ def plan_decision(
     if price > 0 and quote_is_stale(price_info, now=moment, require_timestamp=False):
         units, reason = 0, "stale_quote"
     action = ("BUY" if held <= 0 else "ACCUMULATE") if remaining > 0 else ("SELL" if units >= held-0.001 else "TRIM")
+    ranking = plan.get("eligible_top7", [])
+    rank = ranking.index(symbol)+1 if symbol in ranking else 0
+    if remaining > 0 and held <= 0 and rank > ENTRY_COUNT:
+        units, reason = 0, "retention_requires_holding"
     return {"model": MODEL_KEY, "plan_revision": plan.get("revision", ""), "account": plan.get("account"),
+            "membership_policy": plan.get("membership_policy", ""), "retention_rank": rank,
             "verdict": action if units > 0 else "HOLD", "units": units,
             "alloc_cny": (1 if remaining > 0 else -1)*units*price if units else 0,
             "target_weight_pct": _number(order.get("target_weight_pct")),

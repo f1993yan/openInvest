@@ -153,7 +153,7 @@ start-invest-backend.bat
 
 - `jobs.market_monitor_quotes.call_committee()` 直接调用 `backend.server.run_committee_direct()`，不通过 `http://127.0.0.1:8766`。
 - `jobs.market_monitor_quotes.build_behavioral_factor_context()` 在每轮委员会前只构建一次 A 股横截面。它读取两年日线，调用 `core.ashare_behavioral_factor.assess_behavioral_universe()`，并把每只标的评估作为可选 `behavioral_factor` 传给 Direct 委员会。
-- 因子前四成员与逆波动目标仓位存放在 `data/behavioral_factor_state.json`，每 5 个交易日更新。分数和最近三个月标的级证据可随新收盘数据重算，但五日内不切换目标成员；`data/` 被 git 忽略。
+- 因子前四成员、逆波动参考仓位与合格前七排名存放在 `data/behavioral_factor_state.json`，周日计算、下一交易日 09:30 激活。账户优先保留合格前七的已有持仓，再从前四补足最多四席；日度评分不改变已冻结的排名和订单；`data/` 被 git 忽略。
 - `build_hk_spatio_factor_context()` 只构建港股横截面，使用已完成日线、公开恒指 93 只参考池和 `core.hk_spatio_temporal_factor`；只返回用户持仓/关注标的，不自动扩充列表。港股前四与逆波动目标独立存放在 `data/hk_spatio_factor_state.json`，每 20 个交易日更新，不读写 A 股状态。
 - A 股优化器使用行为因子的经验 20 日收益和目标仓位；港股优化器使用时空动量代理的经验 20 日收益和目标仓位。两者都不再为本市场回退到 `_estimate_expected_return_pct()`；其他市场保持原路径。
 - 行为因子的 5 个百分点免交易带只抑制因子目标附近的反复调仓。委员会/优化器给出的高置信卖出仍可越过免交易带；成本锚定持仓纪律已停用，不再作为越过免交易带的依据。

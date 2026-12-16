@@ -125,19 +125,25 @@ def _next_behavioral_session_open(moment: datetime) -> str:
 
 
 def _factor_targets(assessments: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+    from core.ashare_behavioral_factor import ENTRY_COUNT, RETENTION_LIMIT
+
+    rows = {str(s): a if isinstance(a, dict) else a.as_dict() for s, a in assessments.items()}
+    # Freeze the ranking at the same cutoff as the published top four. For a
+    # rounded tie keep the original factor picks first, then use symbol order.
+    ranked = sorted(
+        (s for s, r in rows.items() if r.get("eligible", r.get("selected"))),
+        key=lambda s: (-float(rows[s].get("score", 0)), not rows[s].get("selected"), s),
+    )[:RETENTION_LIMIT]
+    if set(ranked[:ENTRY_COUNT]) != {s for s, r in rows.items() if r.get("selected")}:
+        raise ValueError("inconsistent_behavioral_ranking")
+    ranks = {s: i for i, s in enumerate(ranked, 1)}
     return {
-        str(symbol): {
-            "selected": bool(getattr(assessment, "selected", False))
-            if not isinstance(assessment, dict)
-            else bool(assessment.get("selected", False)),
-            "target_weight_pct": float(
-                getattr(assessment, "target_weight_pct", 0.0)
-                if not isinstance(assessment, dict)
-                else assessment.get("target_weight_pct", 0.0)
-                or 0.0
-            ),
+        s: {
+            "selected": bool(r.get("selected")),
+            "target_weight_pct": float(r.get("target_weight_pct") or 0),
+            "retention_rank": ranks.get(s, 0),
         }
-        for symbol, assessment in assessments.items()
+        for s, r in rows.items()
     }
 
 
@@ -206,7 +212,7 @@ def schedule_behavioral_factor_targets(
         for s, t in (prior.get("targets") or {}).items():
             score = assessments.get(s)
             reason = score.get("reason") if isinstance(score, dict) else getattr(score, "reason", "")
-            if t.get("selected") and reason == "insufficient_history":
+            if (t.get("selected") or t.get("retention_rank")) and reason == "insufficient_history":
                 raise ValueError("previous_member_history_unavailable")
     pending = {
         "rebalance_date": str(latest_date or ""),
@@ -239,18 +245,29 @@ def schedule_behavioral_factor_targets(
 
 def apply_frozen_membership(assessments, targets, revision, reason_suffix=""):
     """Missing scores are not a membership event. The activated target is authoritative."""
-    from core.ashare_behavioral_factor import AShareBehavioralAssessment
+    from core.ashare_behavioral_factor import AShareBehavioralAssessment, ENTRY_COUNT, RETENTION_LIMIT
 
     if not revision or not targets:
         return {}
     members = sorted(s for s, t in targets.items() if t.get("selected"))
+    ranking = []
+    ranked_state = any("retention_rank" in t for t in targets.values())
+    if ranked_state:
+        ranks = {s: t.get("retention_rank") for s, t in targets.items()}
+        if any(type(i) is not int or not 0 <= i <= RETENTION_LIMIT for i in ranks.values()):
+            raise ValueError("invalid_retention_rank")
+        ranking = sorted((s for s in ranks if ranks[s]), key=ranks.get)
+        if (any(ranks[s] != i for i, s in enumerate(ranking, 1))
+                or sorted(ranking[:ENTRY_COUNT]) != members):
+            raise ValueError("inconsistent_retention_ranking")
     result = {}
-    for s in sorted(set(assessments) | set(members)):
+    for s in sorted(set(assessments) | set(members) | set(ranking)):
         score = assessments.get(s) or AShareBehavioralAssessment(symbol=s)
         result[s] = {
             **score.as_dict(), "selected": s in members,
             "target_weight_pct": float((targets.get(s) or {}).get("target_weight_pct") or 0),
             "target_revision": revision, "active_target_members": members,
+            **({"active_eligible_top7": ranking} if ranked_state else {}),
             "reason": score.reason + reason_suffix,
         }
     return result
@@ -317,7 +334,7 @@ def build_behavioral_factor_context(
         and (not previous_targets or not previous_date or sessions_since >= BEHAVIORAL_REBALANCE_SESSIONS)
     )
     if refresh_targets and (set(histories) != set(symbols) or any(
-        t.get("selected") and s in symbols and assessments[s].reason == "insufficient_history"
+        (t.get("selected") or t.get("retention_rank")) and s in symbols and assessments[s].reason == "insufficient_history"
         for s, t in previous_targets.items() if s in assessments
     )):
         log.warning("因子输入不完整；保留已生效目标")
@@ -335,13 +352,7 @@ def build_behavioral_factor_context(
         target_refresh_at = datetime.now(
             ZoneInfo("Asia/Shanghai")
         ).isoformat(timespec="seconds")
-        targets = {
-            symbol: {
-                "selected": assessment.selected,
-                "target_weight_pct": assessment.target_weight_pct,
-            }
-            for symbol, assessment in assessments.items()
-        }
+        targets = _factor_targets(assessments)
         try:
             atomic_write_json(state_file, {
                 "model": "a_share_behavioral_v1",

@@ -14,6 +14,9 @@ from typing import Any, Dict, Mapping, Optional, Sequence
 
 import pandas as pd
 
+ENTRY_COUNT = 4
+RETENTION_LIMIT = 7
+
 
 @dataclass(frozen=True)
 class AShareBehavioralAssessment:
@@ -311,7 +314,7 @@ def assess_behavioral_universe(
     histories: Mapping[str, pd.DataFrame],
     *,
     as_of: Any = None,
-    top_k: int = 4,
+    top_k: int = ENTRY_COUNT,
     gross_exposure: float = 0.95,
     max_weight: float = 0.35,
 ) -> Dict[str, AShareBehavioralAssessment]:

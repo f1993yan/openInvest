@@ -153,6 +153,12 @@ def _sector_summary(row: Dict[str, Any]) -> str:
 def _behavioral_factor_badge(row: Dict[str, Any]) -> str:
     """Describe model target membership without implying an account holding."""
     factor = row.get("behavioral_factor") or {}
+    plan = row.get("portfolio_optimizer") or (row.get("operation") or {}).get("portfolio_optimizer") or {}
+    rank = int(_safe_num(plan.get("retention_rank")))
+    if plan.get("selected") and 5 <= rank <= 7:
+        return f"第{rank}名保留 目标{_allocation_target_weight(row):.1f}%"
+    if 1 <= rank <= 4 and plan.get("selected") is False:
+        return "因子前四 未入组合"
     if factor.get("selected") is not True:
         return ""
     target = _allocation_target_weight(row)
@@ -169,7 +175,7 @@ def _allocation_target_weight(row: Dict[str, Any]) -> float:
 
 
 def _behavioral_factor_targets(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    selected = [row for row in rows if _behavioral_factor_badge(row)]
+    selected = [row for row in rows if (row.get("behavioral_factor") or {}).get("selected") is True]
     return sorted(
         selected,
         key=lambda row: (
