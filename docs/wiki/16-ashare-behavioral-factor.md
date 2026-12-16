@@ -6,7 +6,7 @@
 
 旧 A 股确定性回退把 regime、30 日动量、MA20/MA120、价格分位、RSI 和弱 LLM 先验直接相加。历史对照中它容易产生高换手，且单标的技术信号不能回答“当前横截面应该持有哪些股票”。
 
-生产基座把 A 股改为可审计的横截面行为因子。默认模式为 `algorithm_only`，不调用 LLM 委员会或审核。2026-10-30 起桌面/Direct 后端的执行仓位改由[交易成本正则化组合](18-transaction-cost-portfolio.md)联合求解，本文的因子公式、校准、前四成员与周日激活机制不变。Android Chaquopy 本地仍使用旧单股优化器。显式设置 `INVEST_COMMITTEE_MODE=llm` 可开启多角色解释，但不能覆盖新组合的剩余订单。
+生产基座把 A 股改为可审计的横截面行为因子。默认模式为 `algorithm_only`，不调用 LLM 委员会或审核。2026-10-30 起桌面/Direct 后端的执行仓位改由[交易成本正则化组合](18-transaction-cost-portfolio.md)联合求解，本文的因子公式、校准、公开前四与周日计算、下一交易日激活机制不变。Android Chaquopy 本地仍使用旧单股优化器。显式设置 `INVEST_COMMITTEE_MODE=llm` 可开启多角色解释，但不能覆盖新组合的剩余订单。
 
 ## 2. 因子公式
 
@@ -29,7 +29,7 @@ BehavioralScore = 0.65 Momentum
 R60 > 0  且  Close > EMA100
 ```
 
-合格标的按 `BehavioralScore` 取前四。因子参考仓位按 20 日年化波动率倒数分配，总风险资产上限 95%，单股上限 35%。桌面生产的新组合保留成员和校准收益，执行目标另行联合优化，不直接照搬逆波动参考仓位。
+合格标的按 `BehavioralScore` 取前四。因子参考仓位按 20 日年化波动率倒数分配，总风险资产上限 95%，单股上限 35%。桌面组合按账户优先保留合格前七内的老持仓，空位由前四补足，使用原校准收益，执行目标另行联合优化，不直接照搬逆波动参考仓位。
 
 ## 3. 兼容单股优化器权重
 
@@ -81,7 +81,7 @@ data/behavioral_factor_state.json
 
 该文件包含关注/持仓标的派生出的**因子模型目标组合**，属于本地生成数据，必须保持 git ignored。`targets.<symbol>.selected=true` 只表示标的进入因子目标前四，不表示真实账户或委员会影子账户已经持有。真实持仓只能以 `accounts.db` 的 `real` 账户为准。状态文件和 API 评估同时通过 `selection_scope=factor_model_target_portfolio`、`represents_account_holdings=false`（单标的评估中为 `represents_account_holding=false`）明确这个边界。
 
-两次周日调仓之间保持的是“目标组合成员资格”，审计原因为 `target_membership_frozen_from_...`，不能写成 `held` 或翻译成“仍持有”。新组合不再使用旧 5 个百分点免交易带；它固定本周目标股数，仅检查未完成的订单。前四之外目标为零，成交后不再靠单股正预期长期保留残仓。
+两次周日调仓之间保持的是“目标组合成员资格”，审计原因为 `target_membership_frozen_from_...`，不能写成 `held` 或翻译成“仍持有”。新组合不再使用旧 5 个百分点免交易带；它固定本周目标股数，仅检查未完成的订单。2026-12-16 起额外冻结 `targets.<symbol>.retention_rank`（1 至 7，其他为 0）。公开前四、账户四席和实际持仓是三份不同的名单；账户名单外才强制归零。桌面卡片会标明第 5 至 7 名保留或前四未入组合。
 
 周日计算不会直接覆盖当前生效目标。它写入 `pending_target_update`，其中包含完整目标、评分时间、数据截止日和下一个 XSHG 交易日 09:30 的生效时间；监控轮次到达该时间后一次性提升为当前目标。这样周日评分与周一开盘之间不会提前交易，也不会再因为旧的五交易日锚点把生效时间推迟到下一周。旧版没有 `activation_policy` 或 `pending_target_update` 的状态仍按五交易日冻结规则兼容读取。
 
@@ -101,7 +101,7 @@ jobs.market_monitor_runtime.run_monitor_round
 
 日度选股由 `core.daily_stock_selector.build_daily_selection()` 复用同一因子。新闻、板块资金和北向资金先生成候选池，行为因子再执行资格门与横截面排名；最终 `stocks`、`reference_pool` 和 `action_pool` 只包含 `behavioral_selected=true` 的前四成员。历史窗口为两年；综合分只负责排列这四只股票，因子占 40%，新闻、板块资金、基本面、路径风险、技术时点和现金可买约束仍保留，但不能把未进因子前四的标的重新加回结果。
 
-周日 `behavioral_factor_calculation` 仍在内部计算持仓与关注列表的完整横截面，以便委员会知道未入选标的的目标仓位为 0；面向用户的 `data/behavioral_factor_assessments.json` 只写入前四，并通过 `candidate_count` / `selected_count` 记录过滤规模。内部状态 `data/behavioral_factor_state.json` 保持完整，不作为选股名单展示。桌面摘要中的“更新”是周日评分完成时间，“生效”是下一个交易日 09:30；若当前仍处于周末或开盘前，显示的目标仍是上一版生效目标。
+周日 `behavioral_factor_calculation` 仍在内部计算持仓与关注列表的完整横截面，用于冻结保留排名和区分因子参考仓位与账户执行仓位；面向用户的 `data/behavioral_factor_assessments.json` 只写入前四，并通过 `candidate_count` / `selected_count` 记录过滤规模。内部状态 `data/behavioral_factor_state.json` 保持完整，不作为选股名单展示。桌面摘要中的“更新”是周日评分完成时间，“生效”是下一个交易日 09:30；若当前仍处于周末或开盘前，显示的目标仍是上一版生效目标。
 
 生产决策不再回退旧技术收益模型。缺少有效因子时，后端先合并目标标的、真实持仓与关注列表补建横截面；仍失败则输出 `WAIT/factor_unavailable`，桌面显示灰色卡片并禁止交易。日度选股会过滤这类候选，并在摘要写入 `factor_unavailable_filtered`。
 
@@ -127,7 +127,7 @@ HTTP/App 接口只新增可选 `behavioral_factor` 字段，原有字段没有�
 | 最大回撤 | -11.0715% | -21.6536% |
 | 交易数 | 17 | 351 |
 
-这不是生产收益承诺。上述研究每 20 个交易日调仓，当前生产使用周日计算/下一交易日生效的前四，并叠加交易成本组合与实际账户约束。两者不是相同策略，不能把 `+63.8573%` 写成生产预期；新组合的十个月对照与限制见第 18 章。
+这不是生产收益承诺。上述研究每 20 个交易日调仓，当前生产使用周日计算/下一交易日生效的前四开仓、前七保留规则，并叠加交易成本组合与实际账户约束。两者不是相同策略，不能把 `+63.8573%` 写成生产预期；新组合的十个月对照与限制见第 18 章。
 
 研究脚本：
 

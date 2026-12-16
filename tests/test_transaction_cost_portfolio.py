@@ -25,6 +25,70 @@ def factors():
             for s in ["600001", "600002", "600003", "600004"]}
 
 
+def test_fixed_seven_uses_frozen_ranks_and_separate_account_slots(tmp_path):
+    from core.ashare_behavioral_factor import AShareBehavioralAssessment
+    from jobs.market_monitor_quotes import (schedule_behavioral_factor_targets,
+        _activate_due_behavioral_targets, apply_frozen_membership)
+    stocks = [str(600000 + i) for i in range(1, 10)]
+    scores = {s: AShareBehavioralAssessment(symbol=s, selected=i < 4, eligible=i < 8,
+              score=90-i if i < 8 else 100, expected_return_pct=8, low_confidence=False,
+              target_weight_pct=23.75 if i < 4 else 0, reason="scored") for i,s in enumerate(stocks)}
+    path = tmp_path/"targets.json"
+    weekly = schedule_behavioral_factor_targets(scores, latest_date="2026-10-23", state_path=path,
+        now=datetime.fromisoformat("2026-10-25T22:00:00+08:00"))
+    assert weekly["targets"] == {}
+    active = _activate_due_behavioral_targets(path, weekly, now=NOW)
+    # Daily scores change, but the activated ranks must not.
+    daily = {s: replace(f, score=100-f.score, eligible=False) for s,f in scores.items()}
+    fs = apply_frozen_membership(daily, active["targets"], active["targets_effective_at"])
+    common = dict(trades=[], cash=100000, pending_cash=0, prices={s: {"price":10} for s in stocks},
+                  factors=fs, state_path=tmp_path/"plan.json", now=NOW, history_loader=histories)
+    def holdings(*ranks):
+        return [{"symbol":stocks[i-1], "market":"a", "units":100} for i in ranks]
+    def members(plan):
+        return {s for s,o in plan["orders"].items() if o["selected"]}
+    real = prepare_account_plan(**common, account="real", holdings=holdings(2, 7, 8, 9))
+    assert members(real) == set(stocks[:3] + [stocks[6]])
+    assert real["eligible_top7"] == stocks[:7]
+    for s in stocks[7:]:
+        assert real["orders"][s]["remaining_units"] == -100
+        assert real["orders"][s]["reason"] == "outside_retention_exit"
+    shadow = prepare_account_plan(**common, account="committee", holdings=holdings(4, 5, 6, 7))
+    assert members(shadow) == set(stocks[3:7])
+    assert members(prepare_account_plan(**common, account="empty", holdings=[])) == set(stocks[:4])
+    crowded = prepare_account_plan(**common, account="full", holdings=holdings(1, 2, 4, 5, 7))
+    assert members(crowded) == {stocks[i-1] for i in (1,2,4,5)}
+    assert [s for s,f in fs.items() if f["selected"]] == stocks[:4]
+    again = prepare_account_plan(**common, account="real", holdings=holdings(2))
+    assert members(again) == members(real)
+    assert again["orders"][stocks[6]]["remaining_units"] == 0
+    assert again["revision"] == real["revision"]
+    # A missing score cannot be interpreted as removal of the retained seventh.
+    del daily[stocks[6]]
+    sparse = apply_frozen_membership(daily, active["targets"], active["targets_effective_at"])
+    partial = prepare_account_plan(**{**common,"factors":sparse}, account="retry", holdings=holdings(7,8))
+    assert partial["exit_only"] and partial["orders"][stocks[6]]["remaining_units"] == 0
+    assert partial["orders"][stocks[7]]["remaining_units"] == -100
+    recovered = prepare_account_plan(**common, account="retry", holdings=holdings(8))
+    assert not recovered["exit_only"] and recovered["orders"][stocks[6]]["remaining_units"] == 0
+    assert members(recovered) == members(partial)
+    fs[stocks[5]]["active_eligible_top7"] = stocks[:6]
+    with pytest.raises(ValueError, match="inconsistent_retention_ranking"):
+        prepare_account_plan(**common, account="real", holdings=holdings(7))
+    with pytest.raises(ValueError, match="previous_member_history_unavailable"):
+        schedule_behavioral_factor_targets({**scores, stocks[6]: AShareBehavioralAssessment(symbol=stocks[6])},
+            latest_date="2026-10-30", state_path=path, now=NOW)
+    assert json.loads(path.read_text()) == active
+
+
+def test_fixed_seven_missing_rank_or_score_does_not_fake_an_exit():
+    from jobs.market_monitor_quotes import apply_frozen_membership
+    targets = {s: {**f,"retention_rank":i} for i,(s,f) in enumerate(factors().items(),1)}
+    targets["600005"] = {"selected":False, "retention_rank":6}
+    with pytest.raises(ValueError, match="inconsistent_retention_ranking"):
+        apply_frozen_membership({}, targets, "week")
+
+
 def test_joint_self_financing_and_outside_target_full_exit():
     symbols = ["600001", "600002", "600003", "600004", "600005"]
     result = optimize_transaction_cost_portfolio(symbols=symbols,

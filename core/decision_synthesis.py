@@ -157,9 +157,14 @@ def synthesize_decision(
         execution_blocked=execution_blocked,
     )
     if portfolio_optimizer:
+        rank = int(portfolio_optimizer.get("retention_rank") or 0)
+        in_plan = portfolio_optimizer.get("selected")
+        membership = "入选本周账户组合" if in_plan else "未入选本周账户组合"
+        if rank:
+            membership = f"本周因子第{rank}名，" + ("老持仓保留" if in_plan and rank > 4 else membership)
         evidence = [
             f"组合目标仓位 {float(portfolio_optimizer.get('target_weight_pct', 0)):.1f}%",
-            "入选本周因子前四" if portfolio_optimizer.get("selected") else "不在本周因子前四",
+            membership,
         ]
         if expected_return is not None and portfolio_optimizer.get("selected"):
             evidence.append(f"因子20日预期收益 {float(expected_return):+.1f}%")
@@ -168,7 +173,10 @@ def synthesize_decision(
         if right_side_gate and optimizer_action in {"BUY", "ACCUMULATE"}:
             evidence.append("新建仓趋势条件通过" if right_side_gate.get("allow") else "等待新建仓趋势条件通过")
         reason = str(portfolio_optimizer.get("reason") or "")
-        if reason == "outside_top4_exit":
+        if reason == "outside_retention_exit":
+            primary_reason = ("本周组合名额已满，按排名退出" if rank else
+                              "未进本周合格前七，按组合计划卖出")
+        elif reason == "outside_top4_exit":
             primary_reason = "已退出本周前四，按组合计划卖出并腾出资金"
         elif final_action in {"BUY", "ACCUMULATE", "TRIM", "SELL"}:
             primary_reason = "按本周组合计划调仓，已计入交易成本和整体风险"
@@ -186,6 +194,7 @@ def synthesize_decision(
                 "stale_quote": "行情已过期，等待最新报价",
                 "limit_down_sell_blocked": "当前接近跌停，等待可卖条件满足",
                 "waiting_for_mode_plan": "交易模式已切换，等待新组合计划",
+                "retention_requires_holding": "第五至第七名只保留已有持仓，不能新开仓",
                 "missing_price": "缺少有效报价，暂不交易",
             }.get(reason, "等待组合计划和交易条件满足")
         strategy = "先完成卖出，再按实际到账现金买入；本周已完成的订单不自动重建。"

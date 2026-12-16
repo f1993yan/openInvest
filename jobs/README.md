@@ -32,10 +32,10 @@ APScheduler 自动发现的定时任务。每个 `.py` 配套一个 `.yml` 描�
 关键边界：
 
 - `call_committee()` 直接调用 `backend.server.run_committee_direct()`，不依赖 8766 HTTP。
-- `build_behavioral_factor_context()` 对本轮持仓与关注 A 股一次性读取两年历史，生成前四目标、逆波动仓位和每标的独立优化器权重；目标状态写入已忽略的 `data/behavioral_factor_state.json`，每 5 个交易日更新。周日 `behavioral_factor_calculation` 对外写出的 `data/behavioral_factor_assessments.json` 只列前四，完整横截面仅用于内部零目标和委员会判断。
+- `build_behavioral_factor_context()` 对本轮持仓与关注 A 股一次性读取两年历史，生成前四目标、逆波动仓位和每标的独立优化器权重；目标状态写入已忽略的 `data/behavioral_factor_state.json`，周日同时冻结合格前七排名，下一交易日开盘生效。周日 `behavioral_factor_calculation` 对外写出的 `data/behavioral_factor_assessments.json` 只列前四，完整横截面仅用于内部零目标和委员会判断。
 - `build_hk_spatio_factor_context()` 只处理港股，以公开恒指 93 只参考池计算 20/60/120 日时空动量排名，只返回用户列表中的评估；前四使用逆波动目标仓位，20 日冻结状态写入独立的 `data/hk_spatio_factor_state.json`。港股缺少有效横截面时返回 `WAIT`，不回退旧技术模型。
 - 每标的兼容权重回看最近 63 个交易日，由 `n/(n+20)` 样本可靠度与后验正收益概率确定；新 A 股组合不再使用旧单股目标仓位惩罚，该字段继续保留用于历史统计。
-- 桌面 A 股默认先由 `services.ashare_allocation.prepare_account_plan` 对真实/影子账户分别联合求解交易成本正则化目标，再由后端读取剩余订单；计划存入 Git ignored 的 `data/ashare_allocation_state.json`。周日因子下一交易日激活不变；前四之外目标为零，买入仅使用实际可用现金，盈利/现金模式分别预留至少 5%/35%。
+- 桌面 A 股默认先由 `services.ashare_allocation.prepare_account_plan` 对真实/影子账户分别联合求解交易成本正则化目标，再由后端读取剩余订单；计划存入 Git ignored 的 `data/ashare_allocation_state.json`。周日因子下一交易日激活不变；`fixed_top7_v1` 优先保留合格前七中的老持仓，新开仓限前四，最多四席，账户名单之外目标为零，买入仅使用实际可用现金，盈利/现金模式分别预留至少 5%/35%。
 - `entry_exit_points` 是入场/出场技术参考，会随行情刷新。
 - 成本锚定的 `position_exit_plan` / `position_exit_policy` / `position_exit_discipline_review` 已从生产链路停用：不再影响优化器预期收益、提醒评分、提醒阈值、窗口状态或详情文案。
 - 周度持仓纪律任务、YAML 和策略模块已删除；旧 API 字段只保留空对象兼容。
