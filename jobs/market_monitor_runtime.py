@@ -747,8 +747,7 @@ def run_monitor_round():
                     new_units = _safe_num(fh.get("units")) if fh else 0.0
                     if new_units > 0:
                         new_cost = _safe_num(fh.get("avg_cost") or fh.get("cost_basis") or fh.get("cost") or s.get("cost"))
-                        mark_px = _safe_num((prices.get(sym_u) or prices.get(s.get("symbol")) or {}).get("price")) or new_cost
-                        new_pos_pct = round((new_units * mark_px) / total_assets * 100.0, 2) if total_assets > 0 else 0.0
+                        new_pos_pct = round((new_units * new_cost) / total_assets * 100.0, 2) if total_assets > 0 else 0.0
                     else:
                         new_units = 0.0
                         new_pos_pct = 0.0
@@ -872,7 +871,7 @@ def run_monitor_round():
                 real_trades=real_trades_now,
                 real_actionable=actionable,
                 real_plan=real_plan,
-                now=round_dt,
+                now=datetime.now(),
                 notify_fn=send_windows_toast,
                 prefetched_histories=round_histories or None,
                 entry_gates_by_symbol=entry_gates_,

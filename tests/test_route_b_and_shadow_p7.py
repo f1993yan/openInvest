@@ -1091,7 +1091,7 @@ def test_runtime_ledger_refresh_syncs_liquidated_and_trimmed_position_pct_and_co
     assert rows["600001"]["cost"] == 0.0
     assert rows["600001"]["is_holding"] is False
     assert rows["600002"]["units"] == 300.0
-    assert rows["600002"]["position_pct"] == pytest.approx(3.0)
+    assert rows["600002"]["position_pct"] == pytest.approx(2.7)
     assert rows["600002"]["is_holding"] is True
 
 
@@ -1301,4 +1301,185 @@ def test_shadow_p7_preserves_last_known_price_and_blocks_incomplete_finalization
     assert st_ok["evaluation"]["live_max_dd_pct"] == 0.0
     assert st_ok["evaluation"]["shadow_max_dd_pct"] > -0.5
     assert st_ok["evaluation"]["incomplete_days"] == 0
+
+
+def test_shadow_p7_defers_init_filters_stale_quotes_and_allows_exit_only_sells(monkeypatch, tmp_path):
+    from datetime import timedelta, timezone
+
+    histories = {
+        f"60000{i}": _make_history(100 + i, drift=0.0012 + 0.0003 * i, vol=0.010, periods=420)
+        for i in range(6)
+    }
+    monkeypatch.setattr("utils.market_data_provider.get_history_data", lambda s, period, **kw: histories[s])
+    cfg = {"ashare_shadow_model": MODEL_KEY, "ashare_shadow_cycles": 4, "trading_mode": "active_profit"}
+    stocks = [{"symbol": s, "name": s, "market": "a"} for s in sorted(histories)]
+    real_holdings = [{"symbol": "600005", "name": "600005", "market": "a", "units": 1000, "cost": 10.0, "avg_cost": 10.0}]
+    gates_hold = {s["symbol"]: {"allow": False} for s in stocks}
+
+    tracker = tmp_path / "defer_stale_tracker.json"
+    alloc_p = tmp_path / "ds_alloc.json"
+    factor_p = tmp_path / "ds_factor.json"
+    md_p = tmp_path / "ds.md"
+    json_p = tmp_path / "ds.json"
+
+    # 1. Deferred init when holding quote is missing (would otherwise pollute baseline at 90,000)
+    missing_init_prices = {s: {"price": 20.0} for s in histories if s != "600005"}
+    st_def = run_shadow_p7_round(
+        config=cfg, prices=missing_init_prices, all_stocks=stocks, real_holdings=real_holdings, real_cash=80_000.0,
+        real_pending_cash=0.0, real_trades=[], real_actionable=[], real_plan={"status": "optimal", "exit_only": False},
+        now=datetime(2026, 11, 2, 10, 0, tzinfo=TZ), tracker_path=tracker, alloc_state_path=alloc_p,
+        factor_state_path=factor_p, report_md_path=md_p, report_json_path=json_p,
+        history_loader=lambda s: histories[s], entry_gates_by_symbol=gates_hold,
+    )
+    assert st_def["initialized"] is False
+    assert st_def["deferred_reason"] == "missing_initial_prices"
+    assert not tracker.exists()
+
+    # Subsequent round with valid quote -> clean baseline at 100,000
+    full_prices = {s: {"price": 20.0} for s in histories}
+    sessions = [
+        datetime(2026, 11, 2, 10, 5, tzinfo=TZ), datetime(2026, 11, 4, 10, 0, tzinfo=TZ), datetime(2026, 11, 6, 10, 0, tzinfo=TZ),
+        datetime(2026, 11, 9, 10, 0, tzinfo=TZ), datetime(2026, 11, 11, 10, 0, tzinfo=TZ), datetime(2026, 11, 13, 10, 0, tzinfo=TZ),
+        datetime(2026, 11, 16, 10, 0, tzinfo=TZ), datetime(2026, 11, 18, 10, 0, tzinfo=TZ), datetime(2026, 11, 20, 10, 0, tzinfo=TZ),
+        datetime(2026, 11, 23, 10, 0, tzinfo=TZ), datetime(2026, 11, 25, 10, 0, tzinfo=TZ),
+    ]
+    for dt in sessions:
+        st_init = run_shadow_p7_round(
+            config=cfg, prices=full_prices, all_stocks=stocks, real_holdings=real_holdings, real_cash=80_000.0,
+            real_pending_cash=0.0, real_trades=[], real_actionable=[], real_plan={"status": "optimal", "exit_only": False},
+            now=dt, tracker_path=tracker, alloc_state_path=alloc_p, factor_state_path=factor_p,
+            report_md_path=md_p, report_json_path=json_p, history_loader=lambda s: histories[s],
+            entry_gates_by_symbol=gates_hold,
+        )
+    saved_init = json.loads(tracker.read_text(encoding="utf-8"))
+    assert saved_init["initial_equity"] == 100_000.0
+
+    # 2. Stale quote (is_stale=True) on week 4 Friday MUST NOT overwrite last_known_prices or finalize
+    stale_dt = datetime(2026, 11, 27, 14, 56, tzinfo=TZ)
+    stale_prices = dict(full_prices)
+    stale_prices["600005"] = {
+        "price": 5.0,
+        "is_stale": True,
+        "fetched_at": (stale_dt - timedelta(minutes=10)).astimezone(timezone.utc).isoformat(),
+    }
+    st_stale = run_shadow_p7_round(
+        config=cfg, prices=stale_prices, all_stocks=stocks, real_holdings=real_holdings, real_cash=80_000.0,
+        real_pending_cash=0.0, real_trades=[], real_actionable=[], real_plan={"status": "optimal", "exit_only": False},
+        now=stale_dt, tracker_path=tracker, alloc_state_path=alloc_p, factor_state_path=factor_p,
+        report_md_path=md_p, report_json_path=json_p, history_loader=lambda s: histories[s],
+        entry_gates_by_symbol=gates_hold,
+    )
+    assert st_stale["live_equity"] == 100_000.0
+    assert st_stale["evaluation_done"] is False
+    saved_stale = json.loads(tracker.read_text(encoding="utf-8"))
+    assert saved_stale["last_known_prices"]["600005"] == 20.0
+    assert saved_stale["daily_nav"]["2026-11-27"]["incomplete"] is True
+
+    # 3. exit_only plan still executes legal shadow SELL fills without advancing completed_cycles
+    exit_tracker = tmp_path / "exit_only_tracker.json"
+    exit_plan = {
+        "model": MODEL_KEY, "account": "shadow_p7", "revision": "r-exit", "week": [2026, 45],
+        "effective_at": "2026-11-02T09:30:00+08:00", "exit_only": True,
+        "orders": {
+            "600005": {
+                "remaining_units": -500, "reason": "exit_top7", "selected": False,
+                "target_weight_pct": 0.0, "target_units": 0, "baseline_units": 1000,
+            }
+        },
+        "solver": {"status": "exit_only"},
+    }
+    monkeypatch.setattr("services.shadow_p7_tracker.prepare_account_plan", lambda **kw: exit_plan)
+    st_exit = run_shadow_p7_round(
+        config=cfg, prices=full_prices, all_stocks=stocks, real_holdings=real_holdings, real_cash=80_000.0,
+        real_pending_cash=0.0, real_trades=[], real_actionable=[], real_plan={"status": "optimal", "exit_only": False},
+        now=datetime(2026, 11, 2, 10, 0, tzinfo=TZ), tracker_path=exit_tracker,
+        alloc_state_path=tmp_path / "ea.json", factor_state_path=tmp_path / "ef.json",
+        report_md_path=tmp_path / "e.md", report_json_path=tmp_path / "e.json",
+        history_loader=lambda s: histories[s], entry_gates_by_symbol=gates_hold,
+    )
+    assert st_exit["completed_cycles"] == 0
+    saved_exit = json.loads(exit_tracker.read_text(encoding="utf-8"))
+    assert saved_exit["week_sessions"] == {}
+    assert [t["direction"] for t in saved_exit["shadow_trades"]] == ["SELL"]
+    assert saved_exit["shadow_trades"][0]["units"] == 500.0
+
+
+def test_runtime_passes_post_analysis_now_to_shadow_p7(monkeypatch):
+    from datetime import timedelta, timezone
+    from unittest.mock import MagicMock
+    import db.account_ledger as accounts
+    import jobs.market_monitor_common as common
+    import jobs.market_monitor_runtime as runtime
+    import jobs.market_price_sentinel as sentinel
+    import services.ashare_allocation as allocation
+    import services.shadow_p7_tracker as tracker_mod
+    import utils.market_data_provider as provider
+
+    t_start = datetime(2026, 11, 27, 14, 56, 0, tzinfo=TZ)
+    clock = {"now": t_start}
+
+    class _Clock:
+        @staticmethod
+        def now(tz=None):
+            dt = clock["now"]
+            return dt.replace(tzinfo=None) if tz is None else dt
+
+    monkeypatch.setattr(runtime, "datetime", _Clock)
+    stocks = [{"symbol": "600001", "name": "A1", "market": "a", "units": 0, "position_pct": 0.0, "cost": 0.0}]
+
+    ledger = MagicMock()
+    ledger.stocks_for_committee_input.side_effect = lambda cfg, account: stocks if account == "real" else []
+    ledger.list_holdings.return_value = []
+    ledger.list_trades.return_value = []
+    ledger.account_summary.return_value = {"cash_cny": 50_000.0, "t2_pending_cash_cny": 0.0}
+    ledger.snapshot_daily_pnl.return_value = []
+    ledger.new_analysis_id.side_effect = lambda sym, src: f"id:{sym}"
+    monkeypatch.setattr(accounts, "AccountLedger", lambda: ledger)
+
+    cfg = {
+        "holdings": [], "watchlist": stocks, "cash": 50_000.0, "total_assets": 100_000.0,
+        "monitor_action_email_enabled": False, "ashare_allocation_model": ROUTE_B_MODEL_KEY,
+        "ashare_shadow_model": MODEL_KEY,
+    }
+    monkeypatch.setattr(runtime, "load_config", lambda: dict(cfg))
+    monkeypatch.setattr(common, "load_crawler_settings", lambda: {"frequency_minutes": 4, "news_frequency_minutes": 10, "news_refresh_enabled": False})
+    news_cache = MagicMock()
+    news_cache.get.return_value = []
+    monkeypatch.setattr(runtime, "_NEWS_CACHE", news_cache)
+    monkeypatch.setattr(runtime, "load_sector_cache_mapping", lambda: {})
+    monkeypatch.setattr(runtime, "load_entry_exit_alert_state", lambda: {})
+    monkeypatch.setattr(runtime, "build_behavioral_factor_context", lambda s, **kw: {})
+    monkeypatch.setattr(runtime, "build_hk_spatio_factor_context", lambda s: {})
+    monkeypatch.setattr(runtime, "update_entry_exit_alert_state", lambda **kw: ([], []))
+    monkeypatch.setattr(runtime, "write_report", lambda *a, **kw: None)
+    monkeypatch.setattr(runtime, "write_monitor_window_snapshot", lambda *a, **kw: None)
+    monkeypatch.setattr(runtime, "MONITOR_POPUPS_ENABLED", False)
+    monkeypatch.setattr(runtime.time, "sleep", lambda s: None)
+    st_mock = MagicMock()
+    st_mock.return_value.evaluate_round.return_value = {}
+    monkeypatch.setattr(sentinel, "IntradayPriceSentinel", st_mock)
+    monkeypatch.setattr(allocation, "enabled", lambda *a: True)
+    monkeypatch.setattr(allocation, "prepare_account_plan", lambda **kw: {"model": ROUTE_B_MODEL_KEY, "revision": "r1", "orders": {}, "exit_only": False})
+    monkeypatch.setattr(allocation, "preview_active_decision", lambda sym, **kw: {
+        "model": ROUTE_B_MODEL_KEY, "account": "real", "plan_revision": "r1",
+        "verdict": "HOLD", "units": 0, "alloc_cny": 0.0, "reason": "hold",
+    })
+    monkeypatch.setattr(provider, "quote_is_stale", lambda *a, **kw: False)
+    monkeypatch.setattr(runtime, "fetch_sina_prices", lambda syms: {s: {"price": 10.0, "change_pct": 0.0, "fetched_at": clock["now"].astimezone(timezone.utc).isoformat()} for s in syms})
+
+    def _slow_committee(**kw):
+        clock["now"] = t_start + timedelta(seconds=90)
+        return {
+            "success": True, "symbol": kw["symbol"], "name": kw["name"], "verdict": "HOLD",
+            "confidence": 0.6, "suggested_alloc_cny": 0.0, "right_side_trend_gate": {"allow": True},
+            "portfolio_optimizer": {"model": ROUTE_B_MODEL_KEY, "account": "real", "plan_revision": "r1", "verdict": "HOLD", "units": 0, "alloc_cny": 0.0, "reason": "hold"},
+        }
+
+    monkeypatch.setattr(runtime, "call_committee", _slow_committee)
+    seen_now = []
+    monkeypatch.setattr(tracker_mod, "run_shadow_p7_round", lambda **kw: seen_now.append(kw["now"]) or {"enabled": True, "completed_cycles": 0, "target_cycles": 4})
+
+    runtime.run_monitor_round()
+    assert len(seen_now) == 1
+    assert seen_now[0].replace(tzinfo=None) == (t_start + timedelta(seconds=90)).replace(tzinfo=None)
 

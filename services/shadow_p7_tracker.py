@@ -37,6 +37,7 @@ from jobs.trading_mode import DEFAULT_TRADING_MODE, normalize_trading_mode
 from services.ashare_allocation import (
     _clock, _local, is_ashare, plan_decision, prepare_account_plan, shadow_model_key,
 )
+from utils.market_data_provider import quote_is_stale
 from utils.safe_persistence import atomic_write_json
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -84,12 +85,23 @@ def _count_completed_cycles(
     return completed
 
 
+def _fresh_price(info: Optional[Dict[str, Any]], moment: Optional[datetime] = None) -> float:
+    if not isinstance(info, dict):
+        return 0.0
+    if quote_is_stale(info, now=moment, require_timestamp=False):
+        return 0.0
+    px = _safe_float(info.get("price"))
+    return px if px > 0 else 0.0
+
+
 def _portfolio_equity_with_status(
     holdings: List[Dict[str, Any]],
     cash: float,
     pending_cash: float,
     prices: Dict[str, Dict[str, Any]],
     last_known_prices: Optional[Dict[str, float]] = None,
+    *,
+    now: Optional[datetime] = None,
 ) -> Tuple[float, List[str]]:
     total = max(0.0, _safe_float(cash)) + max(0.0, _safe_float(pending_cash))
     missing_symbols: List[str] = []
@@ -98,7 +110,7 @@ def _portfolio_equity_with_status(
         if units <= 0:
             continue
         sym = str(h.get("symbol") or "").upper()
-        px = _safe_float((prices.get(sym) or {}).get("price"))
+        px = _fresh_price(prices.get(sym), moment=now)
         if px <= 0:
             missing_symbols.append(sym)
             last_px = _safe_float((last_known_prices or {}).get(sym))
@@ -113,9 +125,11 @@ def _portfolio_equity(
     pending_cash: float,
     prices: Dict[str, Dict[str, Any]],
     last_known_prices: Optional[Dict[str, float]] = None,
+    *,
+    now: Optional[datetime] = None,
 ) -> float:
     total, _ = _portfolio_equity_with_status(
-        holdings, cash, pending_cash, prices, last_known_prices=last_known_prices,
+        holdings, cash, pending_cash, prices, last_known_prices=last_known_prices, now=now,
     )
     return total
 
@@ -480,16 +494,30 @@ def run_shadow_p7_round(
         if _safe_float(v) > 0
     }
     for k, info in (prices or {}).items():
-        px = _safe_float((info or {}).get("price"))
+        px = _fresh_price(info, moment=moment)
         if px > 0:
             last_known_prices[str(k).upper()] = px
 
     if not state.get("initialized"):
         norm_holdings = _normalize_holdings(real_holdings)
         norm_trades = _normalize_trades(real_trades)
-        init_eq = _portfolio_equity(
-            norm_holdings, real_cash, real_pending_cash, prices, last_known_prices=last_known_prices,
+        init_eq, init_missing = _portfolio_equity_with_status(
+            norm_holdings, real_cash, real_pending_cash, prices,
+            last_known_prices=last_known_prices, now=moment,
         )
+        if init_missing:
+            log.warning("影子 P7 首次初始化延迟：持仓缺少有效现价 %s", init_missing)
+            return {
+                "enabled": True,
+                "initialized": False,
+                "deferred_reason": "missing_initial_prices",
+                "missing_price_symbols": init_missing,
+                "session": session,
+                "iso_week": _iso_week_label(session),
+                "completed_cycles": 0,
+                "target_cycles": target_cycles,
+                "evaluation_done": False,
+            }
         state = {
             "version": 1,
             "initialized": True,
@@ -672,11 +700,12 @@ def run_shadow_p7_round(
             log.warning("影子 P7 轮次计算跳过: %s: %s", type(exc).__name__, exc)
 
     _, live_missing_pre = _portfolio_equity_with_status(
-        real_holdings, real_cash, real_pending_cash, prices, last_known_prices=last_known_prices,
+        real_holdings, real_cash, real_pending_cash, prices,
+        last_known_prices=last_known_prices, now=moment,
     )
     _, shadow_missing_pre = _portfolio_equity_with_status(
         state["shadow_holdings"], state["shadow_cash"], state["shadow_pending_cash"],
-        prices, last_known_prices=last_known_prices,
+        prices, last_known_prices=last_known_prices, now=moment,
     )
     pre_missing_symbols = sorted(set(live_missing_pre) | set(shadow_missing_pre))
     if pre_missing_symbols:
@@ -697,15 +726,25 @@ def run_shadow_p7_round(
         active_weeks, week_sessions, moment, min_sessions=max(1, int(min_sessions_per_week)),
     )
 
-    if open_now and shadow_actionable and shadow_round_ok:
-        _execute_shadow_fills(state, shadow_actionable, prices, session, moment)
+    if open_now and shadow_actionable:
+        if shadow_round_ok:
+            _execute_shadow_fills(state, shadow_actionable, prices, session, moment)
+        elif shadow_plan is not None and shadow_plan.get("exit_only"):
+            exit_sells = [
+                a for a in shadow_actionable
+                if str(a.get("verdict") or "").upper() in {"SELL", "TRIM"}
+                and _fresh_price(prices.get(str(a.get("symbol") or "").upper()), moment=moment) > 0
+            ]
+            if exit_sells:
+                _execute_shadow_fills(state, exit_sells, prices, session, moment)
 
     live_eq, live_missing = _portfolio_equity_with_status(
-        real_holdings, real_cash, real_pending_cash, prices, last_known_prices=last_known_prices,
+        real_holdings, real_cash, real_pending_cash, prices,
+        last_known_prices=last_known_prices, now=moment,
     )
     shadow_eq, shadow_missing = _portfolio_equity_with_status(
         state["shadow_holdings"], state["shadow_cash"], state["shadow_pending_cash"],
-        prices, last_known_prices=last_known_prices,
+        prices, last_known_prices=last_known_prices, now=moment,
     )
     missing_price_symbols = sorted(set(live_missing) | set(shadow_missing))
     nav_complete = bool(shadow_round_ok) and not missing_price_symbols
