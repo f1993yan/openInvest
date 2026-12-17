@@ -683,8 +683,8 @@ def select_optimal_actionable_alerts(
     sector-concentration penalties, so the selected basket is diversified rather
     than merely the highest raw score that fits the cash budget.
     """
-    from core.transaction_cost_portfolio import MODEL_KEY, PARAMETERS
-    planned = [r for r in results if r and (r.get("portfolio_optimizer") or {}).get("model") == MODEL_KEY]
+    from core.transaction_cost_portfolio import ACTIVE_MODEL_KEYS, PARAMETERS
+    planned = [r for r in results if r and (r.get("portfolio_optimizer") or {}).get("model") in ACTIVE_MODEL_KEYS]
     if planned:
         # Portfolio weights are already jointly optimized: do not re-score the
         # basket with single-name heuristics or the old 5pp no-trade band.
@@ -983,7 +983,7 @@ def select_portfolio_plan_alerts(
     same_day_bought_units_by_symbol=None,
 ):
     """Execute only remaining plan units; never spend hypothetical sell cash."""
-    from core.transaction_cost_portfolio import PARAMETERS
+    from core.transaction_cost_portfolio import PARAMETERS, enforce_ashare_order_qty
     from utils.market_data_provider import quote_is_stale
 
     by_symbol = {str(s.get("symbol", "")).upper(): s for s in stocks}
@@ -1012,22 +1012,35 @@ def select_portfolio_plan_alerts(
         elif verdict in {"BUY", "ACCUMULATE"}:
             if _is_limit_up_buy_blocked(result, info):
                 reason = "limit_up_buy_blocked"
+            held_units = _safe_num(stock.get("units"))
             affordable = max(0, budget-PARAMETERS.minimum_fee_cny)/(price*(1+PARAMETERS.fee_rate+PARAMETERS.slippage_rate))
-            units = int(min(units, affordable)//100)*100
-            if symbol.startswith("688") and _safe_num(stock.get("units")) <= 0 and units < 200:
-                units = 0
+            raw_buy = int(min(units, affordable)//100)*100
+            units = enforce_ashare_order_qty(symbol, 1, raw_buy, held_units)
             if units <= 0:
-                reason = reason or "cash_reserve_insufficient"
+                reason = reason or (
+                    "star_market_min_200_blocked"
+                    if symbol.startswith(("688", "689")) and raw_buy >= 100
+                    else "cash_reserve_insufficient"
+                )
         else:
-            sellable = max(0, _safe_num(stock.get("units"))-_safe_num((same_day_bought_units_by_symbol or {}).get(symbol)))
-            units = min(units, sellable)
+            held_units = _safe_num(stock.get("units"))
+            sellable = max(0, held_units - _safe_num((same_day_bought_units_by_symbol or {}).get(symbol)))
+            raw_sell = min(units, sellable)
+            if bool(plan.get("allow_odd_lot_exit")) and not symbol.startswith(("688", "689")) and abs(raw_sell - sellable) < 1e-6:
+                units = raw_sell
+            else:
+                units = enforce_ashare_order_qty(symbol, -1, int(math.floor(raw_sell + 1e-6)), held_units)
             limit = (30 if symbol.startswith(("4", "8", "92")) else
                      20 if symbol.startswith(("300", "301", "688", "689")) else
                      5 if "ST" in str(stock.get("name", "")).upper() else 10)
             if _safe_num(info.get("change_pct")) <= -limit+.15:
                 reason = "limit_down_sell_blocked"
             elif units <= 0:
-                reason = "same_day_a_share_t1_sell_blocked"
+                reason = (
+                    "star_market_min_200_blocked"
+                    if symbol.startswith(("688", "689")) and sellable > 0
+                    else "same_day_a_share_t1_sell_blocked"
+                )
         if len(selected) >= max_alerts:
             reason = reason or "plan_order_queued"
         if reason:

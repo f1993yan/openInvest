@@ -19,6 +19,7 @@ from jobs.market_monitor_quotes import schedule_behavioral_factor_targets
 log = logging.getLogger("jobs.behavioral_factor_calculation")
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 ASSESSMENTS_FILE = PROJECT_ROOT / "data" / "behavioral_factor_assessments.json"
+SHADOW_P7_FACTOR_STATE_PATH = PROJECT_ROOT / "data" / "shadow_p7_behavioral_factor_state.json"
 
 
 def run() -> str:
@@ -57,7 +58,9 @@ def run() -> str:
 
     # 3. Pull 2y histories and assess
     from utils.market_data_provider import get_history_data
-    from core.ashare_behavioral_factor import assess_behavioral_universe
+    from core.ashare_behavioral_factor import LEGACY_MODEL_KEY, assess_behavioral_universe
+    from core.transaction_cost_portfolio import MODEL_KEY as LEGACY_ALLOC_MODEL_KEY
+    from services.ashare_allocation import active_factor_model_key, shadow_model_key
     from concurrent.futures import ThreadPoolExecutor, as_completed
     from utils.safe_persistence import atomic_write_json
 
@@ -77,7 +80,12 @@ def run() -> str:
         log.warning("Incomplete weekly price histories; retaining active and pending targets")
         return "Weekly update deferred: incomplete history coverage."
 
-    assessments = assess_behavioral_universe(histories)
+    primary_factor_model = active_factor_model_key(config)
+    assessments = (
+        assess_behavioral_universe(histories)
+        if primary_factor_model == LEGACY_MODEL_KEY
+        else assess_behavioral_universe(histories, model_key=primary_factor_model)
+    )
     if not assessments:
         log.warning("Assessments failed to generate.")
         return "Assessments failed."
@@ -108,9 +116,22 @@ def run() -> str:
             latest_date=latest_date,
             score_updated_at=score_updated_at,
             now=datetime.fromisoformat(score_updated_at),
+            model_key=primary_factor_model,
         )
+        if shadow_model_key(config) == LEGACY_ALLOC_MODEL_KEY:
+            shadow_assessments = assess_behavioral_universe(histories)
+            if shadow_assessments:
+                schedule_behavioral_factor_targets(
+                    shadow_assessments,
+                    latest_date=latest_date,
+                    score_updated_at=score_updated_at,
+                    state_path=SHADOW_P7_FACTOR_STATE_PATH,
+                    now=datetime.fromisoformat(score_updated_at),
+                    model_key=LEGACY_MODEL_KEY,
+                )
         log.info(
-            "Successfully scheduled behavioral factor targets for the next trading-session open."
+            "Successfully scheduled behavioral factor targets (%s) for the next trading-session open.",
+            primary_factor_model,
         )
     except Exception as e:
         log.warning(f"Failed to schedule behavioral factor state: {e}")
@@ -119,6 +140,7 @@ def run() -> str:
     try:
         atomic_write_json(assessments_file, {
             "date": score_updated_at,
+            "model": primary_factor_model,
             "selection_scope": "factor_model_target_portfolio",
             "candidate_count": len(assessments),
             "selected_count": len(serializable),

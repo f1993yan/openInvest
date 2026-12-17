@@ -72,8 +72,8 @@ def _trigger_summary(action: Dict[str, Any]) -> str:
 
 
 def _review_one_line(action: Dict[str, Any]) -> str:
-    from core.transaction_cost_portfolio import MODEL_KEY
-    if (action.get("portfolio_optimizer") or {}).get("model") == MODEL_KEY:
+    from core.transaction_cost_portfolio import ACTIVE_MODEL_KEYS
+    if (action.get("portfolio_optimizer") or {}).get("model") in ACTIVE_MODEL_KEYS:
         return str((action.get("decision_synthesis") or {}).get("primary_reason") or "按本周组合剩余计划调仓")
     review = str(action.get("optimizer_review") or "")
     for line in review.splitlines():

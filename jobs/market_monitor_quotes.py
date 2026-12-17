@@ -193,6 +193,7 @@ def schedule_behavioral_factor_targets(
     score_updated_at: Optional[str] = None,
     state_path: Optional[Path] = None,
     now: Optional[datetime] = None,
+    model_key: str = "a_share_behavioral_v1",
 ) -> Dict[str, Any]:
     """Persist Sunday scores for activation at the next trading-session open."""
     from jobs.market_monitor_common import _PROJECT_ROOT
@@ -221,7 +222,7 @@ def schedule_behavioral_factor_targets(
         "targets": targets,
     }
     state = {
-        "model": "a_share_behavioral_v1",
+        "model": model_key,
         "selection_scope": "factor_model_target_portfolio",
         "represents_account_holdings": False,
         "selection_semantics": (
@@ -278,6 +279,7 @@ def build_behavioral_factor_context(
     *,
     state_path: Optional[Path] = None,
     now: Optional[datetime] = None,
+    model_key: Optional[str] = None,
 ) -> Dict[str, Dict[str, Any]]:
     """Build a shared cross-section using the currently active target state."""
     symbols = sorted({
@@ -288,10 +290,18 @@ def build_behavioral_factor_context(
     })
     if not symbols:
         return {}
-    from core.ashare_behavioral_factor import assess_behavioral_universe
+    from core.ashare_behavioral_factor import LEGACY_MODEL_KEY, assess_behavioral_universe
     from jobs.market_monitor_common import _PROJECT_ROOT
     from utils.market_data_provider import get_history_data
     from utils.safe_persistence import atomic_write_json
+
+    if model_key is not None:
+        effective_model = model_key
+    elif state_path is None:
+        from services.ashare_allocation import active_factor_model_key
+        effective_model = active_factor_model_key()
+    else:
+        effective_model = LEGACY_MODEL_KEY
 
     histories: Dict[str, Any] = {}
     with ThreadPoolExecutor(max_workers=min(8, len(symbols))) as pool:
@@ -304,7 +314,10 @@ def build_behavioral_factor_context(
                     histories[symbol] = frame
             except Exception as exc:
                 log.warning(f"A股行为因子历史数据缺失 {symbol}: {exc}")
-    assessments = assess_behavioral_universe(histories)
+    if effective_model == LEGACY_MODEL_KEY:
+        assessments = assess_behavioral_universe(histories)
+    else:
+        assessments = assess_behavioral_universe(histories, model_key=effective_model)
     if not assessments:
         return {}
 
@@ -329,7 +342,8 @@ def build_behavioral_factor_context(
     sessions_since = sum(1 for value in calendar if previous_date and value > previous_date)
     previous_targets = dict(previous.get("targets") or {})
     scheduled_policy = previous.get("activation_policy") == "next_trading_session"
-    refresh_targets = (
+    model_changed = bool(previous.get("model")) and previous.get("model") != effective_model
+    refresh_targets = model_changed or (
         not scheduled_policy
         and (not previous_targets or not previous_date or sessions_since >= BEHAVIORAL_REBALANCE_SESSIONS)
     )
@@ -355,7 +369,7 @@ def build_behavioral_factor_context(
         targets = _factor_targets(assessments)
         try:
             atomic_write_json(state_file, {
-                "model": "a_share_behavioral_v1",
+                "model": effective_model,
                 **state_semantics,
                 "rebalance_date": latest_date,
                 "rebalance_sessions": BEHAVIORAL_REBALANCE_SESSIONS,

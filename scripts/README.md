@@ -16,7 +16,7 @@ CLI 脚本入口 + 一次性维护工具。**不在生产 cron 里跑**（生产
 | `clean_pnl_history.py` `check_benchmark_freshness.py` | PnL 数据维护工具 | 按需 |
 | `backtest_committee.py` | 历史窗口内回测委员会决策（offline） | 研究用 |
 | `diagnose.py` | 健康检查（memory / .env / DB / yfinance 全链路 ping） | 排错用 |
-| `activate_ashare_allocation.py` | 备份后生成 A 股交易成本组合计划、刷新窗口并启用模型；不下单、不发邮件，重复调用不重开已完成订单 | 升级/迁移后按需 |
+| `activate_ashare_allocation.py` | 备份、生成账户计划、刷新窗口并写回 P7 模型名；不下单、不发邮件 | 仅用于旧 P7；路线 B 请按[配置说明](../docs/wiki/18-transaction-cost-portfolio.md)操作 |
 | `test_gemini_cli.py` | Gemini CLI 集成 smoke test | 偶尔 |
 
 ## 与其他目录的关系
