@@ -425,12 +425,6 @@ def run_shadow_p7_round(
     iso_week = _iso_week_label(session)
     active_weeks = list(state.get("active_weeks") or [])
     week_sessions = {k: list(v) for k, v in (state.get("week_sessions") or {}).items()}
-    if not week_sessions and state.get("daily_nav"):
-        for d_str in sorted(state["daily_nav"]):
-            wk = _iso_week_label(d_str)
-            week_sessions.setdefault(wk, [])
-            if d_str not in week_sessions[wk]:
-                week_sessions[wk].append(d_str)
 
     if prefetched_histories is not None:
         p7_factors = build_behavioral_factor_context(
@@ -456,6 +450,7 @@ def run_shadow_p7_round(
         effective_history_loader = _cached_loader
     shadow_actionable: List[Dict[str, Any]] = []
     shadow_plan: Optional[Dict[str, Any]] = None
+    shadow_round_ok = False
     if p7_factors:
         try:
             shadow_plan = prepare_account_plan(
@@ -492,8 +487,8 @@ def run_shadow_p7_round(
                     gate_ok = True
                     if entry_gate_fn is not None:
                         gate_ok = bool(entry_gate_fn(sym_u))
-                    elif entry_gates_by_symbol is not None and sym_u in entry_gates_by_symbol:
-                        gate_ok = bool((entry_gates_by_symbol[sym_u] or {}).get("allow", False))
+                    elif entry_gates_by_symbol is not None:
+                        gate_ok = bool((entry_gates_by_symbol.get(sym_u) or {}).get("allow", False))
                     if not gate_ok:
                         dec = {
                             **dec,
@@ -527,11 +522,14 @@ def run_shadow_p7_round(
                 portfolio_value=shadow_eq,
                 same_day_bought_units_by_symbol=bought_today,
             )
+            if shadow_plan is not None and not shadow_plan.get("exit_only"):
+                shadow_round_ok = True
         except Exception as exc:
+            shadow_round_ok = False
+            shadow_actionable = []
             log.warning("影子 P7 轮次计算跳过: %s: %s", type(exc).__name__, exc)
 
-    shadow_valid = shadow_plan is not None and not shadow_plan.get("exit_only")
-    if shadow_valid:
+    if shadow_round_ok:
         if iso_week not in active_weeks:
             active_weeks.append(iso_week)
         cur_sessions = week_sessions.setdefault(iso_week, [])

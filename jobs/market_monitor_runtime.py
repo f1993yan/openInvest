@@ -73,7 +73,8 @@ def _refresh_stale_prices(prices: Dict, symbols: List[str]) -> None:
 
 
 def _recheck_portfolio_result(result: Dict, *, price_info: Dict, ledger: Any,
-                            is_holding: bool, account: str = "real") -> None:
+                            is_holding: bool, account: str = "real",
+                            expected_model: Optional[str] = None) -> None:
     """Revalidate frozen orders after slow analysis, keeping entry permissions."""
     from core.transaction_cost_portfolio import ACTIVE_MODEL_KEYS, portfolio_decision_as_optimizer
     from core.decision_synthesis import synthesize_decision
@@ -84,12 +85,16 @@ def _recheck_portfolio_result(result: Dict, *, price_info: Dict, ledger: Any,
             or result.get("execution_blocked") or ledger is None
             or audit.get("reason") == "portfolio_plan_unavailable"):
         return
-    decision = preview_active_decision(result["symbol"], account=account,
-                                       price_info=price_info, ledger=ledger,
-                                       model_key=audit.get("model"))
-    if audit.get("plan_revision") != decision.get("plan_revision"):
-        decision = {**decision, "verdict": "WAIT", "units": 0, "alloc_cny": 0,
+    if expected_model is not None and audit.get("model") != expected_model:
+        decision = {**audit, "verdict": "WAIT", "units": 0, "alloc_cny": 0,
                     "reason": "portfolio_plan_unavailable"}
+    else:
+        decision = preview_active_decision(result["symbol"], account=account,
+                                           price_info=price_info, ledger=ledger,
+                                           model_key=expected_model or audit.get("model"))
+        if audit.get("plan_revision") != decision.get("plan_revision"):
+            decision = {**decision, "verdict": "WAIT", "units": 0, "alloc_cny": 0,
+                        "reason": "portfolio_plan_unavailable"}
     optimizer = portfolio_decision_as_optimizer(decision, price=_safe_num(price_info.get("price")),
         factor=SimpleNamespace(**(result.get("behavioral_factor") or {})))
     verdict, alloc = optimizer.verdict, optimizer.alloc_cny
@@ -595,7 +600,8 @@ def run_monitor_round():
                 _refresh_stale_prices(prices, [sym])
                 price_info = prices[sym]
                 _recheck_portfolio_result(result, price_info=price_info, ledger=ledger,
-                    is_holding=_safe_num(stock.get("units")) > 0 or _safe_num(stock.get("position_pct")) > 0)
+                    is_holding=_safe_num(stock.get("units")) > 0 or _safe_num(stock.get("position_pct")) > 0,
+                    expected_model=primary_model)
             result = apply_repeated_trade_guard(
                 result,
                 stock=stock,
@@ -625,7 +631,7 @@ def run_monitor_round():
                 shadow_res.setdefault("name", stock["name"])
                 shadow_res.setdefault("market", stock.get("market", "a"))
                 _recheck_portfolio_result(shadow_res, price_info=price_info, ledger=ledger,
-                    is_holding=shadow_pos_pct > 0, account="committee")
+                    is_holding=shadow_pos_pct > 0, account="committee", expected_model=primary_model)
 
                 # Apply guards to shadow result
                 shadow_res = apply_repeated_trade_guard(
@@ -688,7 +694,8 @@ def run_monitor_round():
         sym = result["symbol"]
         stock = stocks_by_symbol[sym]
         _recheck_portfolio_result(result, price_info=prices.get(sym) or {}, ledger=ledger,
-            is_holding=_safe_num(stock.get("units")) > 0 or _safe_num(stock.get("position_pct")) > 0)
+            is_holding=_safe_num(stock.get("units")) > 0 or _safe_num(stock.get("position_pct")) > 0,
+            expected_model=primary_model)
         result.update(apply_limit_up_guard(result, price_info=prices.get(sym) or {}))
         if ledger is not None:
             try:
@@ -698,27 +705,31 @@ def run_monitor_round():
                 log.warning("真实账户决策记录失败 %s: %s", sym, type(exc).__name__)
 
     # 3. 组合级提醒优化：现金预算 + 交易约束 + LLM/点位质量
+    cash_refresh_failed = False
     if ledger is not None:
         try:
             fresh_summary = ledger.account_summary("real")
-            if isinstance(fresh_summary, dict) and fresh_summary.get("cash_cny") is not None:
-                cash = float(fresh_summary.get("cash_cny", cash))
-                t2_pending_cash = float(fresh_summary.get("t2_pending_cash_cny", t2_pending_cash) or 0)
+            if not isinstance(fresh_summary, dict) or fresh_summary.get("cash_cny") is None:
+                raise RuntimeError("invalid_account_summary")
+            cash = float(fresh_summary.get("cash_cny", cash))
+            t2_pending_cash = float(fresh_summary.get("t2_pending_cash_cny", t2_pending_cash) or 0)
             fresh_holdings = ledger.list_holdings("real")
-            if isinstance(fresh_holdings, list):
-                fresh_units = {
-                    str(h.get("symbol") or "").upper(): _safe_num(h.get("units"))
-                    for h in fresh_holdings
-                    if isinstance(h, dict) and h.get("symbol")
-                }
-                all_stocks = [
-                    {**s, "units": fresh_units.get(str(s.get("symbol") or "").upper(), 0.0)}
-                    if str(s.get("market") or "a").lower() == "a"
-                    else s
-                    for s in all_stocks
-                ]
+            if not isinstance(fresh_holdings, list):
+                raise RuntimeError("invalid_holdings_list")
+            fresh_units = {
+                str(h.get("symbol") or "").upper(): _safe_num(h.get("units"))
+                for h in fresh_holdings
+                if isinstance(h, dict) and h.get("symbol")
+            }
+            all_stocks = [
+                {**s, "units": fresh_units.get(str(s.get("symbol") or "").upper(), 0.0)}
+                if str(s.get("market") or "a").lower() == "a"
+                else s
+                for s in all_stocks
+            ]
         except Exception as exc:
-            log.warning("组合筛选前刷新账本余额跳过: %s", type(exc).__name__)
+            cash_refresh_failed = True
+            log.warning("组合筛选前刷新账本余额失败，本轮暂停新增买入提醒: %s", type(exc).__name__)
     trading_mode = normalize_trading_mode(config.get("trading_mode", DEFAULT_TRADING_MODE))
     action_email_enabled = _config_bool(config.get("monitor_action_email_enabled"), True)
     same_day_buys = _same_day_bought_units_by_symbol(
@@ -734,7 +745,7 @@ def run_monitor_round():
     actionable, suppressed_alerts = select_optimal_actionable_alerts(
         results=results,
         prices=prices,
-        cash=cash,
+        cash=0.0 if cash_refresh_failed else cash,
         stocks=all_stocks,
         entry_exit_state=entry_exit_state_before_round,
         max_alerts=int(config.get("max_action_alerts", 4) or 4),
@@ -744,6 +755,7 @@ def run_monitor_round():
         trading_mode=trading_mode,
         same_day_bought_units_by_symbol=same_day_buys,
         recent_real_trades_by_symbol=recent_real_trades,
+        buy_cash_limit=0.0 if cash_refresh_failed else None,
     )
 
     real_holding_symbols = {
