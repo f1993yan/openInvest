@@ -1880,3 +1880,71 @@ def test_shadow_p7_multi_pending_settlement_unrelated_buy_sell_reset_odd_lot_and
     saved_nl = json.loads(no_live_tracker.read_text(encoding="utf-8"))
     assert saved_nl["live_plan_errors"] == 12
 
+
+def test_factor_context_blocks_empty_cold_start_write_failure_and_short_held_on_switch(monkeypatch, tmp_path):
+    from jobs.market_monitor_quotes import build_behavioral_factor_context
+
+    histories = _universe_histories(9, periods=420)
+    short_all = {k: v.tail(20) for k, v in histories.items()}
+    now = datetime(2026, 11, 30, 10, 0, tzinfo=TZ)
+    stocks = [{"symbol": s, "market": "a", "units": 1000 if s == "600006" else 0} for s in sorted(histories)]
+    monkeypatch.setattr("utils.market_data_provider.get_history_data", lambda *a, **kw: None)
+
+    # 1. Cold start with all short histories MUST return {} and NOT freeze an empty list on disk
+    cold_state = tmp_path / "cold_factor.json"
+    cold_fac = build_behavioral_factor_context(
+        stocks, state_path=cold_state, now=now, model_key=E30_MODEL_KEY, histories_cache=short_all,
+    )
+    assert cold_fac == {}
+    assert not cold_state.exists()
+    # Recovering full histories immediately produces valid Route B picks
+    rec_fac = build_behavioral_factor_context(
+        stocks, state_path=cold_state, now=now, model_key=E30_MODEL_KEY, histories_cache=histories,
+    )
+    assert sum(1 for v in rec_fac.values() if v.get("selected")) == 4
+
+    # 2. Switch P7 -> Route B when atomic_write_json fails MUST NOT fall back to P7 frozen list
+    switch_state = tmp_path / "switch_factor.json"
+    p7_fac = build_behavioral_factor_context(
+        stocks, state_path=switch_state, now=now, model_key=LEGACY_MODEL_KEY, histories_cache=histories,
+    )
+    assert p7_fac
+    monkeypatch.setattr("utils.safe_persistence.atomic_write_json", lambda *a, **kw: (_ for _ in ()).throw(OSError("lock")))
+    fail_write_fac = build_behavioral_factor_context(
+        stocks, state_path=switch_state, now=now, model_key=E30_MODEL_KEY, histories_cache=histories,
+    )
+    assert fail_write_fac == {}
+
+    # 3. Switch P7 -> Route B when held/prior stock 600006 only returns 20 bars MUST return {}
+    monkeypatch.undo()
+    monkeypatch.setattr("utils.market_data_provider.get_history_data", lambda *a, **kw: None)
+    one_short = {k: (v.tail(20) if k == "600006" else v) for k, v in histories.items()}
+    short_switch_fac = build_behavioral_factor_context(
+        stocks, state_path=switch_state, now=now, model_key=E30_MODEL_KEY, histories_cache=one_short,
+    )
+    assert short_switch_fac == {}
+
+    # 4. Defense-in-depth in prepare_account_plan against all-insufficient empty selected
+    with pytest.raises(ValueError, match="factor_unavailable_for_portfolio"):
+        prepare_account_plan(
+            account="real",
+            holdings=[{"symbol": "600001", "market": "a", "units": 1000}],
+            trades=[],
+            cash=100_000.0,
+            pending_cash=0.0,
+            prices={"600001": {"price": 10.0}},
+            factors={
+                "600001": {
+                    "selected": False,
+                    "low_confidence": True,
+                    "reason": "insufficient_history",
+                    "target_revision": "2026-11-30",
+                    "active_target_members": [],
+                }
+            },
+            state_path=tmp_path / "empty_alloc.json",
+            now=now,
+            history_loader=lambda s: histories[s],
+            model_key=ROUTE_B_MODEL_KEY,
+        )
+

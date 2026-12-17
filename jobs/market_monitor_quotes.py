@@ -354,10 +354,27 @@ def build_behavioral_factor_context(
     previous_targets = dict(previous.get("targets") or {})
     scheduled_policy = previous.get("activation_policy") == "next_trading_session"
     model_changed = bool(previous.get("model")) and previous.get("model") != effective_model
+    all_short = all(a.reason == "insufficient_history" for a in assessments.values())
+    prior_member_short = any(
+        (t.get("selected") or t.get("retention_rank")) and s in symbols and assessments[s].reason == "insufficient_history"
+        for s, t in previous_targets.items() if s in assessments
+    )
+    held_symbols_input: set[str] = set()
+    for st in stocks:
+        try:
+            if float(st.get("units") or 0) > 0 or float(st.get("position_pct") or 0) > 0:
+                held_symbols_input.add(str(st.get("symbol") or "").strip().upper())
+        except (TypeError, ValueError):
+            continue
+    held_member_short = any(
+        s in assessments and assessments[s].reason == "insufficient_history"
+        for s in held_symbols_input
+    )
+    inputs_compromised = (set(histories) != set(symbols)) or all_short or prior_member_short or held_member_short
     if model_changed:
-        if set(histories) != set(symbols):
+        if inputs_compromised:
             log.warning(
-                "模型切换 %s -> %s 时因子输入不完整；拒绝沿用旧模型名单",
+                "模型切换 %s -> %s 时因子输入不完整或历史不足；拒绝沿用旧模型名单",
                 previous.get("model"),
                 effective_model,
             )
@@ -368,10 +385,10 @@ def build_behavioral_factor_context(
             not scheduled_policy
             and (not previous_targets or not previous_date or sessions_since >= BEHAVIORAL_REBALANCE_SESSIONS)
         )
-        if refresh_targets and (set(histories) != set(symbols) or any(
-            (t.get("selected") or t.get("retention_rank")) and s in symbols and assessments[s].reason == "insufficient_history"
-            for s, t in previous_targets.items() if s in assessments
-        )):
+        if refresh_targets and inputs_compromised:
+            if not previous_targets:
+                log.warning("冷启动因子输入不完整或历史不足；暂停生成空目标名单")
+                return {}
             log.warning("因子输入不完整；保留已生效目标")
             refresh_targets = False
     state_semantics = {
@@ -408,6 +425,13 @@ def build_behavioral_factor_context(
             except Exception as exc:
                 log.warning(f"A股行为因子调仓状态语义迁移失败，本轮结果仍可使用: {exc}")
     active = _read_behavioral_state(state_file)
+    if not active or (active.get("model") and active.get("model") != effective_model):
+        log.warning(
+            "A股行为因子目标状态缺失或模型不匹配 (%s != %s)；暂停本轮组合调仓",
+            active.get("model"),
+            effective_model,
+        )
+        return {}
     revision = str(active.get("targets_effective_at") or active.get("rebalance_date") or "")
     suffix = "" if refresh_targets else f";target_membership_frozen_from_{previous_date}_{sessions_since}_of_5_sessions"
     return apply_frozen_membership(assessments, active.get("targets") or {}, revision, suffix)

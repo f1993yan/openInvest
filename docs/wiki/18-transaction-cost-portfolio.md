@@ -127,7 +127,7 @@ backend.run_committee_direct -> 从计划和账本读取剩余股数
 
 **复核与执行一致性**：
 - `services.ashare_allocation.reconcile_plan()` 按逐条成交流水的净增减量校验持仓变化；即使同一监控间隔内同时发生部分成交与手工修正持仓，超出流水解释范围的变动也会作废当周剩余订单（`inventory_changed_outside_plan`），防止叠加加仓突破模型仓位上限。
-- `jobs.market_monitor_quotes.build_behavioral_factor_context()` 在模型切换且历史行情不完整时拒绝回退沿用旧模型冻结名单，直接返回空上下文并暂停本轮组合建仓/调仓。
+- `jobs.market_monitor_quotes.build_behavioral_factor_context()` 在冷启动或模型切换且行情缺失、全市场历史不足（全员 `insufficient_history`）或已有/上期成员历史不足时，拒绝落盘或沿用旧模型冻结名单，直接返回空上下文并暂停本轮组合建仓/调仓；新名单写盘失败后若读取到跨模型/空状态文件同样 fail-closed 拦截。`prepare_account_plan()` 亦拒绝在全因子 `insufficient_history` 且 `selected` 为空时进入 `exit_only` 清仓。
 - `services.ashare_allocation.prepare_account_plan()` 统一调用 `quote_is_stale(..., require_timestamp=False)` 校验现价时间戳与过期标记，杜绝时间戳已过期的行情在 `is_stale=False` 时冻结失真周目标。
 - `jobs.market_monitor_runtime._recheck_portfolio_result()` 对所有 `ACTIVE_MODEL_KEYS`（P7 与路线 B）均校验复核前重读的当前配置生效模型、重新读取账本余量并比较计划版本；若监控期间配置已切换模型或关闭组合引擎（`off`/`legacy`），旧模型卡片在发布前即降级为 `WAIT`（`units=0`）阻断入选。
 - 最终组合提醒筛选前重新读取最新账本现金与持仓，并按与 `AccountLedger` 一致的成本口径同步刷新每只 A 股的 `units`、`position_pct` 与 `cost`（已清仓标的同步清零，防止桌面快照按旧仓位比例反推持仓）；若账本刷新失败则 fail-closed 暂停本轮新增买入提醒（保留卖出）。
