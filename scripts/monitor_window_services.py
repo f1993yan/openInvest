@@ -489,21 +489,39 @@ def _execute_user_trade_from_row(row: Dict[str, Any], lots: float) -> Dict[str, 
     with AccountLedger() as ledger, ExitStack() as locks:
         config = load_config()
         ledger.ensure_initialized(config)
-        from core.transaction_cost_portfolio import ACTIVE_MODEL_KEYS
-        from services.ashare_allocation import enabled, preview_active_decision
+        from core.transaction_cost_portfolio import ACTIVE_MODEL_KEYS, enforce_ashare_order_qty, is_star_market
+        from services.ashare_allocation import active_model_key, enabled, preview_active_decision
 
         if enabled(config) and str(row.get("market") or "a").lower() == "a":
             import portalocker
             from services.ashare_allocation import STATE_PATH
             locks.enter_context(portalocker.Lock(str(STATE_PATH)+".lock", timeout=30))
+            expected_model = active_model_key(config)
             audit = operation.get("portfolio_optimizer") or {}
             fresh = preview_active_decision(symbol, account="real", price_info=price_info,
-                                            ledger=ledger, require_market_open=False)
+                                            ledger=ledger, require_market_open=False,
+                                            model_key=expected_model)
             fresh_direction = "BUY" if fresh.get("verdict") in {"BUY", "ACCUMULATE"} else "SELL"
-            if (audit.get("model") not in ACTIVE_MODEL_KEYS or audit.get("model") != fresh.get("model") or audit.get("account") != "real"
+            if (audit.get("model") not in ACTIVE_MODEL_KEYS
+                    or audit.get("model") != expected_model
+                    or fresh.get("model") != expected_model
+                    or audit.get("account") != "real"
                     or audit.get("plan_revision") != fresh.get("plan_revision")
                     or direction != fresh_direction or units > _safe_num(fresh.get("units"))):
                 raise ValueError("推荐计划或可执行数量已变化，请刷新后再确认；已成交也可通过手动记账录入")
+            if is_star_market(symbol):
+                held_units = next(
+                    (_safe_num(h.get("units")) for h in ledger.list_holdings("real")
+                     if str(h.get("symbol") or "").upper() == symbol.upper()),
+                    0.0,
+                )
+                legal_units = enforce_ashare_order_qty(
+                    symbol, 1 if direction == "BUY" else -1, int(units), held_units,
+                )
+                if legal_units != int(units):
+                    raise ValueError(
+                        "科创板推荐确认需满足 200 股规则（余额不足 200 股仅可全额清仓）；若为券商部分成交补录，请使用手动记账"
+                    )
         if not decision_id:
             raise ValueError("推荐缺少决策编号，请刷新后再确认；已成交可通过手动记账录入")
         trade = ledger.apply_user_trade(
