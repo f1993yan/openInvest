@@ -152,11 +152,11 @@ start-invest-backend.bat
 核心原则：
 
 - `jobs.market_monitor_quotes.call_committee()` 直接调用 `backend.server.run_committee_direct()`，不通过 `http://127.0.0.1:8766`。
-- `jobs.market_monitor_quotes.build_behavioral_factor_context()` 在每轮委员会前只构建一次 A 股横截面。它读取两年日线，调用 `core.ashare_behavioral_factor.assess_behavioral_universe()`，并把每只标的评估作为可选 `behavioral_factor` 传给 Direct 委员会。
-- 因子前四成员、逆波动参考仓位与合格前七排名存放在 `data/behavioral_factor_state.json`，周日计算、下一交易日 09:30 激活。账户优先保留合格前七的已有持仓，再从前四补足最多四席；日度评分不改变已冻结的排名和订单；`data/` 被 git 忽略。
+- `build_behavioral_factor_context()` 按主模型读取两年历史，调用 `assess_behavioral_universe()`。`real` 和 `committee` 共享主模型因子，但不共享周计划。
+- `data/behavioral_factor_state.json` 保存主模型周目标，周日计算、下一交易日 09:30 激活。路线 B 取 E30 严格前四；只有 P7 使用前七保留规则。
 - `build_hk_spatio_factor_context()` 只构建港股横截面，使用已完成日线、公开恒指 93 只参考池和 `core.hk_spatio_temporal_factor`；只返回用户持仓/关注标的，不自动扩充列表。港股前四与逆波动目标独立存放在 `data/hk_spatio_factor_state.json`，每 20 个交易日更新，不读写 A 股状态。
-- A 股优化器使用行为因子的经验 20 日收益和目标仓位；港股优化器使用时空动量代理的经验 20 日收益和目标仓位。两者都不再为本市场回退到 `_estimate_expected_return_pct()`；其他市场保持原路径。
-- 行为因子的 5 个百分点免交易带只抑制因子目标附近的反复调仓。委员会/优化器给出的高置信卖出仍可越过免交易带；成本锚定持仓纪律已停用，不再作为越过免交易带的依据。
+- 路线 B 的仓位优化直接使用逆波动锚点、协方差和成本，CV 决定额外现金预留，不使用旧单股的 5 个百分点免交易带。P7 的目标函数使用校准收益及换手惩罚。港股仍使用时空动量代理。
+- 开启 P7 对照时，主流程另调用 `run_shadow_p7_round()`，用独立因子和计划模拟成交。对照不属于下面的 `shadow_result`，也不发送交易提醒。详见[影子报告口径](18-transaction-cost-portfolio.md)。
 - 每个标的一次 Direct 调用可以同时携带真实账户和影子账户上下文：`position_pct/cash/holdings` 属于 `real`，`shadow_position_pct/shadow_cash/shadow_holdings` 属于 `committee`。
 - 返回给主窗口、报告和 HTTP `/api/committee` 的是真实账户评估；`shadow_result` 只在 Python 内部给 `jobs.market_monitor_runtime` 执行影子账户，不展示给用户。
 - `jobs.market_monitor_runtime.run_monitor_round()` 是一轮盘中监控的唯一编排入口，负责行情、委员会、账本、新闻、告警和快照输出。

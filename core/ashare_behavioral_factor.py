@@ -16,6 +16,10 @@ import pandas as pd
 
 ENTRY_COUNT = 4
 RETENTION_LIMIT = 7
+LEGACY_MODEL_KEY = "a_share_behavioral_v1"
+E30_MODEL_KEY = "ashare_e30_v1"
+_RESIDUAL_LOOKBACK = 126
+_MOMENTUM_WEIGHTS = ((60, 0.35), (120, 0.30), (252, 0.20), (20, 0.15))
 
 
 @dataclass(frozen=True)
@@ -310,7 +314,122 @@ def _trailing_factor_performance(
     return output
 
 
-def assess_behavioral_universe(
+def _panel_feature_tables(
+    histories: Mapping[str, pd.DataFrame],
+    all_dates: pd.DatetimeIndex,
+) -> Dict[str, pd.DataFrame]:
+    """Compute vectorized per-symbol rolling features aligned to ``all_dates``."""
+    cols = (
+        "ret20", "ret60", "ret120", "ret252",
+        "vol20", "volume_ratio20_120", "above_ema100", "close",
+    )
+    panels = {c: pd.DataFrame(index=all_dates, columns=sorted(histories), dtype=float) for c in cols}
+    for symbol, frame in histories.items():
+        if len(frame) < 253:
+            continue
+        frame = frame[~frame.index.duplicated(keep="last")].sort_index()
+        close = frame["Close"].astype(float)
+        volume = frame["Volume"].astype(float)
+        rets = close.pct_change(fill_method=None)
+        vol20 = rets.rolling(20).std(ddof=1) * math.sqrt(252.0)
+        vol_m20 = volume.rolling(20).mean()
+        vol_m120 = volume.rolling(120).mean()
+        vr = (vol_m20 / vol_m120).where((vol_m20 > 0) & (vol_m120 > 0))
+        ema100 = close.ewm(span=100, adjust=False).mean()
+        above = (close / ema100 - 1.0).where(ema100 > 0)
+        per_sym = pd.DataFrame(
+            {
+                "ret20": close.pct_change(20, fill_method=None),
+                "ret60": close.pct_change(60, fill_method=None),
+                "ret120": close.pct_change(120, fill_method=None),
+                "ret252": close.pct_change(252, fill_method=None),
+                "vol20": vol20,
+                "volume_ratio20_120": vr,
+                "above_ema100": above,
+                "close": close,
+            },
+            index=frame.index,
+        ).reindex(all_dates).ffill()
+        for c in cols:
+            panels[c][symbol] = per_sym[c]
+    return panels
+
+
+def _residual_momentum_panel(
+    histories: Mapping[str, pd.DataFrame],
+    all_dates: pd.DatetimeIndex,
+    active_mask: pd.DataFrame,
+) -> pd.DataFrame:
+    """Strictly causal Leave-One-Out 126-day residual momentum cross-sectional score."""
+    symbols = sorted(histories)
+    returns = pd.DataFrame(
+        {
+            s: (
+                histories[s][~histories[s].index.duplicated(keep="last")]["Close"]
+                .astype(float)
+                .pct_change(fill_method=None)
+            )
+            for s in symbols
+        },
+        index=all_dates,
+        dtype=float,
+    )
+    total = returns.sum(axis=1)
+    count = returns.count(axis=1)
+    raw_by_k: Dict[int, Dict[str, pd.Series]] = {k: {} for k, _w in _MOMENTUM_WEIGHTS}
+    for symbol in symbols:
+        r = returns[symbol].dropna()
+        if len(r) < _RESIDUAL_LOOKBACK + 20:
+            continue
+        tot_s = total.reindex(r.index)
+        cnt_s = count.reindex(r.index)
+        denom = (cnt_s - 1.0).replace(0.0, float("nan"))
+        x = (tot_s - r) / denom
+        slope = x.rolling(_RESIDUAL_LOOKBACK).cov(r) / x.rolling(_RESIDUAL_LOOKBACK).var()
+        intercept = r.rolling(_RESIDUAL_LOOKBACK).mean() - slope * x.rolling(_RESIDUAL_LOOKBACK).mean()
+        err = r - intercept.shift(1) - slope.shift(1) * x
+        for k, _w in _MOMENTUM_WEIGHTS:
+            raw_by_k[k][symbol] = err.rolling(k).sum() / err.rolling(k).std(ddof=1)
+
+    ranked_sum: Optional[pd.DataFrame] = None
+    for k, weight in _MOMENTUM_WEIGHTS:
+        df_k = pd.DataFrame(raw_by_k[k], index=all_dates, columns=symbols, dtype=float).ffill()
+        df_k = df_k.where(active_mask)
+        rk = df_k.rank(axis=1, method="average", pct=True, ascending=True)
+        part = weight * rk
+        ranked_sum = part if ranked_sum is None else (ranked_sum + part)
+    return ranked_sum if ranked_sum is not None else pd.DataFrame(index=all_dates, columns=symbols, dtype=float)
+
+
+def _e30_calibration_samples(
+    point_in_time_histories: Mapping[str, pd.DataFrame],
+    score_e30: pd.DataFrame,
+    eligible_panel: pd.DataFrame,
+    all_dates: pd.DatetimeIndex,
+) -> pd.DataFrame:
+    if len(all_dates) <= 272:
+        return pd.DataFrame()
+    records = []
+    for decision_date in all_dates[252:-20:20]:
+        elig_row = eligible_panel.loc[decision_date]
+        score_row = score_e30.loc[decision_date]
+        for symbol in score_e30.columns:
+            if not bool(elig_row.get(symbol, False)):
+                continue
+            sc = _safe_float(score_row.get(symbol))
+            frame = point_in_time_histories.get(symbol, pd.DataFrame())
+            future = frame[frame.index > decision_date]["Close"].head(20)
+            past = frame[frame.index <= decision_date]["Close"]
+            if not math.isfinite(sc) or len(future) < 20 or past.empty:
+                continue
+            start = _safe_float(past.iloc[-1])
+            end = _safe_float(future.iloc[-1])
+            if start > 0 and end > 0:
+                records.append({"score": sc, "forward_return_pct": (end / start - 1.0) * 100.0})
+    return pd.DataFrame.from_records(records)
+
+
+def assess_e30_universe(
     histories: Mapping[str, pd.DataFrame],
     *,
     as_of: Any = None,
@@ -318,6 +437,121 @@ def assess_behavioral_universe(
     gross_exposure: float = 0.95,
     max_weight: float = 0.35,
 ) -> Dict[str, AShareBehavioralAssessment]:
+    """Route B causal E30 factor: 50% P + 50% LOO 126d R, EMA30 smoothed, strict Top-4."""
+    point_in_time_histories = {
+        str(symbol).strip().upper(): _normalize_history(frame, as_of)
+        for symbol, frame in histories.items()
+    }
+    all_symbols = sorted(point_in_time_histories)
+    if not all_symbols:
+        return {}
+    all_dates = pd.DatetimeIndex(
+        sorted({d for frame in point_in_time_histories.values() if not frame.empty for d in frame.index})
+    )
+    if len(all_dates) < 253:
+        return {s: AShareBehavioralAssessment(symbol=s, model_key=E30_MODEL_KEY) for s in all_symbols}
+
+    panels = _panel_feature_tables(point_in_time_histories, all_dates)
+    active_mask = panels["ret252"].notna() & panels["ret60"].notna() & panels["above_ema100"].notna()
+    eligible_panel = active_mask & (panels["ret60"] > 0.0) & (panels["above_ema100"] > 0.0)
+
+    def _rk(df: pd.DataFrame) -> pd.DataFrame:
+        return df.where(active_mask).rank(axis=1, method="average", pct=True, ascending=True)
+
+    mom_p = (
+        0.35 * _rk(panels["ret60"])
+        + 0.30 * _rk(panels["ret120"])
+        + 0.20 * _rk(panels["ret252"])
+        + 0.15 * _rk(panels["ret20"])
+    )
+    low_turn = _rk(-panels["volume_ratio20_120"])
+    low_vol = _rk(-panels["vol20"])
+    mom_r = _residual_momentum_panel(point_in_time_histories, all_dates, active_mask)
+    # Fall back to P momentum if cross-section lacks sufficient residual history (e.g. tiny synthetic fixtures)
+    composite_mom = 0.5 * mom_p + 0.5 * mom_r.where(mom_r.notna(), mom_p)
+    score_f = 0.65 * composite_mom + 0.25 * low_turn + 0.10 * low_vol
+    score_e30 = score_f.ewm(span=30, adjust=False).mean()
+
+    latest_date = all_dates[-1]
+    latest_elig = eligible_panel.loc[latest_date]
+    latest_scores = score_e30.loc[latest_date].where(latest_elig)
+    valid_latest = latest_scores.dropna()
+    ranked_syms = sorted(
+        valid_latest.index.tolist(),
+        key=lambda s: (-float(valid_latest[s]), s),
+    )
+    selected = ranked_syms[: max(1, int(top_k))]
+
+    latest_features = pd.DataFrame(
+        {
+            "vol20": panels["vol20"].loc[latest_date],
+            "ret60": panels["ret60"].loc[latest_date],
+            "above_ema100": panels["above_ema100"].loc[latest_date],
+            "momentum_score": composite_mom.loc[latest_date],
+            "low_turnover_score": low_turn.loc[latest_date],
+            "low_volatility_score": low_vol.loc[latest_date],
+        }
+    )
+    weights = _inverse_volatility_weights(
+        selected, latest_features, gross_exposure=gross_exposure, max_weight=max_weight,
+    )
+    samples = _e30_calibration_samples(point_in_time_histories, score_e30, eligible_panel, all_dates)
+    cross_section_ok = int(active_mask.loc[latest_date].sum()) >= 4
+
+    assessments: Dict[str, AShareBehavioralAssessment] = {}
+    for symbol in all_symbols:
+        if not bool(active_mask.loc[latest_date].get(symbol, False)):
+            assessments[symbol] = AShareBehavioralAssessment(symbol=symbol, model_key=E30_MODEL_KEY)
+            continue
+        sc = _safe_float(score_e30.loc[latest_date].get(symbol), 0.0)
+        elig = bool(latest_elig.get(symbol, False)) and math.isfinite(sc)
+        expected_return, sample_size = _calibrated_return(sc if elig else float("nan"), samples)
+        is_selected = symbol in selected
+        reason = (
+            "top4_e30_residual_momentum"
+            if is_selected
+            else "eligibility_gate_failed" if not elig else "outside_top4_cross_section"
+        )
+        assessments[symbol] = AShareBehavioralAssessment(
+            symbol=symbol,
+            model_key=E30_MODEL_KEY,
+            score=round(sc * 100.0, 4) if elig else 0.0,
+            expected_return_pct=round(expected_return, 4),
+            target_weight_pct=round(weights.get(symbol, 0.0) * 100.0, 4),
+            eligible=elig,
+            selected=is_selected,
+            low_confidence=not cross_section_ok or sample_size < 20,
+            sample_size=sample_size,
+            components={
+                "momentum": round(_safe_float(latest_features.at[symbol, "momentum_score"], 0.0) * 100.0, 4),
+                "momentum_r": round(_safe_float(mom_r.loc[latest_date].get(symbol), 0.0) * 100.0, 4),
+                "low_turnover": round(_safe_float(latest_features.at[symbol, "low_turnover_score"], 0.0) * 100.0, 4),
+                "low_volatility": round(_safe_float(latest_features.at[symbol, "low_volatility_score"], 0.0) * 100.0, 4),
+                "ret60_pct": round(_safe_float(latest_features.at[symbol, "ret60"], 0.0) * 100.0, 4),
+                "above_ema100_pct": round(_safe_float(latest_features.at[symbol, "above_ema100"], 0.0) * 100.0, 4),
+            },
+            reason=reason,
+        )
+    return assessments
+
+
+def assess_behavioral_universe(
+    histories: Mapping[str, pd.DataFrame],
+    *,
+    as_of: Any = None,
+    top_k: int = ENTRY_COUNT,
+    gross_exposure: float = 0.95,
+    max_weight: float = 0.35,
+    model_key: str = LEGACY_MODEL_KEY,
+) -> Dict[str, AShareBehavioralAssessment]:
+    if model_key == E30_MODEL_KEY:
+        return assess_e30_universe(
+            histories,
+            as_of=as_of,
+            top_k=top_k,
+            gross_exposure=gross_exposure,
+            max_weight=max_weight,
+        )
     point_in_time_histories = {
         str(symbol).strip().upper(): _normalize_history(frame, as_of)
         for symbol, frame in histories.items()

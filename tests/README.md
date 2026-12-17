@@ -12,7 +12,9 @@ pytest 测试套件。`conftest.py` 把仓库根加进 `sys.path`，无需安装
 - `test_event_store.py` / `test_event_watch.py` — 事件溯源在线迁移、宏观常驻查询和触发链路
 - `test_sqlite_lifecycle.py` — WAL checkpoint/truncate 与未提交事务回滚
 - `test_monitor_window_tray.py` — APK launcher 图标选择、托盘线程命令队列、隐藏/恢复/退出行为
-- `test_transaction_cost_portfolio.py` — 解析最优解、成本免交易区、联合预算、前四开仓、前七保留、四席挤出、出榜清仓和缺数恢复、点时数据、订单持久化/成交去重、T+1/跌停、双账户与后端组合权威路径
+- `test_transaction_cost_portfolio.py`：P7 求解、联合预算、前七保留、出榜清仓、点时数据、成交去重、T+1 和后端计划校验。
+- `test_route_b_and_shadow_p7.py`：E30 截点与资格门、CV 缩放、IV_NTZ 预算、科创板和零股、港股取价、切换计划、P7 影子对照及弹窗。
+- `test_behavioral_factor_calculation.py`：周日主模型和 P7 分开调度，公开缓存只列主模型入选者。
 - `test_commsec.py` — CommSec 邮件解析（mock IMAP）
 - `test_gold_price.py` — 金价快照 + DB 兜底逻辑
 - `test_pnl_snapshot.py` — PnL 计算 + SVG 渲染

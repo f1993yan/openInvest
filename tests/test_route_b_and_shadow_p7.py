@@ -1,0 +1,369 @@
+from datetime import datetime
+import json
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from core.ashare_behavioral_factor import (
+    E30_MODEL_KEY,
+    LEGACY_MODEL_KEY,
+    assess_behavioral_universe,
+    assess_e30_universe,
+)
+from core.transaction_cost_portfolio import (
+    MODEL_KEY,
+    ROUTE_B_MODEL_KEY,
+    compute_cv_exposure_cap,
+    enforce_ashare_order_qty,
+    optimize_iv_ntz_portfolio,
+    strict_prior_hk_close,
+)
+from jobs.market_monitor_alerts import select_portfolio_plan_alerts
+from services.ashare_allocation import (
+    ROUTE_B_MEMBERSHIP_POLICY,
+    active_factor_model_key,
+    active_model_key,
+    plan_decision,
+    prepare_account_plan,
+    preview_active_decision,
+    shadow_model_key,
+)
+from services.shadow_p7_tracker import run_shadow_p7_round
+
+TZ = ZoneInfo("Asia/Shanghai")
+
+
+def _make_history(seed: int, drift: float, vol: float = 0.015, periods: int = 340, end: str = "2026-11-27") -> pd.DataFrame:
+    rng = np.random.default_rng(seed)
+    dates = pd.bdate_range(end=end, periods=periods)
+    rets = drift + vol * rng.standard_normal(periods)
+    close = 12.0 * np.exp(np.cumsum(rets))
+    volume = 1_000_000.0 * (1.0 + 0.1 * np.sin(np.arange(periods) / 7.0))
+    return pd.DataFrame({"Close": close, "Volume": volume}, index=dates)
+
+
+def _universe_histories(n: int = 8, periods: int = 340) -> dict[str, pd.DataFrame]:
+    return {
+        f"60000{i}": _make_history(100 + i, drift=0.0005 + 0.0004 * i, vol=0.012 + 0.001 * (i % 3), periods=periods)
+        for i in range(n)
+    }
+
+
+def test_e30_universe_causality_top4_and_eligibility():
+    full = _universe_histories(8, periods=340)
+    cutoff = full["600000"].index[-15]
+    truncated = {s: df.loc[df.index <= cutoff].copy() for s, df in full.items()}
+
+    # Mutate future bars after cutoff to verify zero lookahead
+    shocked = {
+        s: pd.concat([
+            df.loc[df.index <= cutoff],
+            df.loc[df.index > cutoff].assign(Close=lambda x: x["Close"] * 0.2),
+        ])
+        for s, df in full.items()
+    }
+
+    a_trunc = assess_e30_universe(truncated, as_of=cutoff)
+    a_shock = assess_e30_universe(shocked, as_of=cutoff)
+    a_via_dispatch = assess_behavioral_universe(truncated, as_of=cutoff, model_key=E30_MODEL_KEY)
+
+    assert len(a_trunc) == 8
+    selected = [s for s, v in a_trunc.items() if v.selected]
+    assert len(selected) == 4
+    for s in a_trunc:
+        assert a_trunc[s].model_key == E30_MODEL_KEY
+        assert a_trunc[s].score == a_shock[s].score
+        assert a_trunc[s].selected == a_shock[s].selected
+        assert a_trunc[s].selected == a_via_dispatch[s].selected
+        assert a_trunc[s].score == a_via_dispatch[s].score
+        if a_trunc[s].selected:
+            assert a_trunc[s].eligible is True
+            assert a_trunc[s].components["ret60_pct"] > 0
+            assert a_trunc[s].components["above_ema100_pct"] > 0
+
+
+def test_iv_ntz_portfolio_and_cv_scaling_with_fixed_hk_budget():
+    histories = _universe_histories(6, periods=300)
+    # Create volatility spike in last 20 sessions on 600000..600003 so sigma20 >= p80
+    spiked = {}
+    for idx, (s, df) in enumerate(histories.items()):
+        f = df.copy()
+        if idx < 4:
+            mults = [1.06 if j % 2 == 0 else 0.94 for j in range(20)]
+            base = float(f["Close"].iloc[-21])
+            vals = []
+            for m in mults:
+                base *= m
+                vals.append(base)
+            f.iloc[-20:, f.columns.get_loc("Close")] = vals
+        spiked[s] = f
+
+    as_of = str(spiked["600000"].index[-1].date())
+    selected = ["600000", "600001", "600002", "600003"]
+    cv_info = compute_cv_exposure_cap(spiked, selected, as_of=as_of)
+    assert cv_info["fallback"] is False
+    assert cv_info["triggered"] is True
+    assert cv_info["limit"] < 0.95
+    assert cv_info["cash_reserve_floor"] > 0.05
+
+    cov = np.diag([0.02, 0.04, 0.06, 0.08])
+    res = optimize_iv_ntz_portfolio(
+        symbols=selected,
+        current_weights={s: 0.0 for s in selected},
+        selected=set(selected),
+        covariance=cov,
+        budget_fraction=0.70,  # 30% fixed HK 00700 weight
+        fixed_weight=0.30,
+        cash_reserve=cv_info["cash_reserve_floor"],
+    )
+    assert res["model"] == ROUTE_B_MODEL_KEY
+    weights = res["weights"]
+    assert max(weights.values()) <= 0.35 + 1e-6
+    # Inverse-vol ordering: lower variance gets >= weight than higher variance when uncapped
+    assert weights["600000"] >= weights["600003"] - 1e-6
+    assert sum(weights.values()) + res["cash_weight"] + res["estimated_cost_weight"] == pytest.approx(0.70, abs=1e-6)
+    assert sum(weights.values()) <= (0.95 - 0.30) * (1.0 - res["estimated_cost_weight"]) + 1e-6
+
+    # Verify NTZ holds near-anchor positions without churning
+    res_hold = optimize_iv_ntz_portfolio(
+        symbols=selected,
+        current_weights={s: res["anchor"][s] for s in selected},
+        selected=set(selected),
+        covariance=cov,
+        budget_fraction=0.70,
+        fixed_weight=0.30,
+        cash_reserve=cv_info["cash_reserve_floor"],
+    )
+    assert res_hold["estimated_cost_weight"] < 1e-6
+
+
+def test_star_market_200_and_non_star_odd_lot_compliance(tmp_path):
+    assert enforce_ashare_order_qty("688166", 1, 100, held=300) == 0
+    assert enforce_ashare_order_qty("689009", 1, 100, held=0) == 0
+    assert enforce_ashare_order_qty("688166", 1, 200, held=300) == 200
+    assert enforce_ashare_order_qty("688166", -1, 100, held=300) == 0
+    assert enforce_ashare_order_qty("688166", -1, 150, held=150) == 150
+    assert enforce_ashare_order_qty("688166", -1, 390, held=590) == 300
+    assert enforce_ashare_order_qty("002155", -1, 390, held=490) == 300
+    assert enforce_ashare_order_qty("002155", -1, 490, held=490) == 490
+
+    now = datetime(2026, 11, 27, 10, 0, tzinfo=TZ)
+    histories = _universe_histories(4, periods=300)
+    # Use 688166 + 002155 in plan_decision and select_portfolio_plan_alerts
+    factors = {
+        "688166": {"selected": True, "expected_return_pct": 5.0, "target_weight_pct": 25.0, "target_revision": "2026-11-23", "low_confidence": False},
+        "002155": {"selected": True, "expected_return_pct": 5.0, "target_weight_pct": 25.0, "target_revision": "2026-11-23", "low_confidence": False},
+    }
+    h_map = {"688166": histories["600000"], "002155": histories["600001"]}
+    holdings = [
+        {"symbol": "688166", "market": "a", "units": 300.0},
+        {"symbol": "002155", "market": "a", "units": 490.0},
+    ]
+    prices = {"688166": {"price": 50.0}, "002155": {"price": 10.0}}
+    plan = prepare_account_plan(
+        account="real",
+        holdings=holdings,
+        trades=[],
+        cash=5500.0,
+        pending_cash=0.0,
+        prices=prices,
+        factors=factors,
+        state_path=tmp_path / "plan.json",
+        now=now,
+        history_loader=lambda s: h_map[s],
+        model_key=ROUTE_B_MODEL_KEY,
+    )
+    assert plan["model"] == ROUTE_B_MODEL_KEY
+    assert plan["membership_policy"] == ROUTE_B_MEMBERSHIP_POLICY
+    # 688166 existing holding with cash sufficient for only 100sh must be blocked on add
+    plan["orders"]["688166"]["remaining_units"] = 200
+    dec_star_add = plan_decision(
+        plan, symbol="688166", price_info=prices["688166"], holdings=holdings, trades=[], cash=7500.0, now=now,
+    )
+    assert dec_star_add["verdict"] == "HOLD" and dec_star_add["reason"] == "star_market_min_200_blocked"
+
+    # Selected partial trim on STAR 688166 (held=590, bought_today=200 -> 390 sellable -> 300 legal)
+    plan["orders"]["688166"]["remaining_units"] = -390
+    plan["trade_cursor"] = 2
+    plan["observed_units"] = {"688166": 590.0, "002155": 490.0}
+    h_590 = [{"symbol": "688166", "market": "a", "units": 590.0}, {"symbol": "002155", "market": "a", "units": 490.0}]
+    trades_t1 = [
+        {"id": 1, "symbol": "688166", "direction": "BUY", "units": 200, "trade_date": "2026-11-27"},
+        {"id": 2, "symbol": "002155", "direction": "BUY", "units": 100, "trade_date": "2026-11-27"},
+    ]
+    dec_star_trim = plan_decision(
+        plan, symbol="688166", price_info=prices["688166"], holdings=h_590, trades=trades_t1, cash=12000.0, now=now,
+    )
+    assert dec_star_trim["units"] == 300
+
+    # Selected partial trim on non-STAR 002155 (held=490, bought_today=100 -> 390 sellable -> 300 legal)
+    plan["orders"]["002155"]["remaining_units"] = -390
+    dec_main_trim = plan_decision(
+        plan, symbol="002155", price_info=prices["002155"], holdings=h_590, trades=trades_t1, cash=12000.0, now=now,
+    )
+    assert dec_main_trim["units"] == 300
+
+    selected_alerts, _ = select_portfolio_plan_alerts(
+        results=[{
+            "symbol": "688166", "market": "a", "success": True, "name": "688166",
+            "verdict": "TRIM", "suggested_alloc_cny": -19500.0, "portfolio_optimizer": {**dec_star_trim, "units": 390},
+        }],
+        prices=prices,
+        cash=12000.0,
+        stocks=h_590,
+        same_day_bought_units_by_symbol={"688166": 200.0},
+    )
+    assert selected_alerts[0]["execution_units"] == 300
+
+
+def test_strict_prior_hk_close_handles_tz_intraday_and_unsorted():
+    ser = pd.Series(
+        [345.4, 340.0, 342.4, -1.0],
+        index=pd.to_datetime([
+            "2026-12-15 16:00:00+08:00",
+            "2026-12-16 11:30:00+08:00",
+            "2026-12-16 16:00:00+08:00",
+            "2026-12-17 09:30:00+08:00",
+        ]),
+    )
+    # Shuffle index order to verify chronological sort before deduplication
+    shuffled = ser.iloc[[2, 0, 3, 1]]
+    px_dec16 = strict_prior_hk_close(shuffled, pd.Timestamp("2026-12-16 09:30:00+08:00"))
+    px_dec17 = strict_prior_hk_close(shuffled, pd.Timestamp("2026-12-17 09:30:00+08:00"))
+    assert px_dec16 == pytest.approx(345.4)
+    assert px_dec17 == pytest.approx(342.4)
+
+
+def test_route_b_default_config_and_state_transition(tmp_path):
+    assert active_model_key() == ROUTE_B_MODEL_KEY
+    assert active_factor_model_key() == E30_MODEL_KEY
+    assert shadow_model_key() == MODEL_KEY
+
+    state_file = tmp_path / "alloc_state.json"
+    state_file.write_text(json.dumps({"version": 1, "model": MODEL_KEY, "accounts": {"real": {"revision": "old"}}}), encoding="utf-8")
+
+    histories = _universe_histories(4, periods=300)
+    factors = {
+        s: {"selected": True, "expected_return_pct": 4.0, "target_weight_pct": 23.75, "target_revision": "2026-11-23", "low_confidence": False}
+        for s in ["600000", "600001", "600002", "600003"]
+    }
+    now = datetime(2026, 11, 27, 10, 0, tzinfo=TZ)
+    prices = {s: {"price": 12.0} for s in factors}
+    plan = prepare_account_plan(
+        account="real",
+        holdings=[],
+        trades=[],
+        cash=100_000.0,
+        pending_cash=0.0,
+        prices=prices,
+        factors=factors,
+        state_path=state_file,
+        now=now,
+        history_loader=lambda s: histories[s],
+        model_key=ROUTE_B_MODEL_KEY,
+    )
+    assert plan["model"] == ROUTE_B_MODEL_KEY
+    saved = json.loads(state_file.read_text(encoding="utf-8"))
+    assert saved["model"] == ROUTE_B_MODEL_KEY
+
+    dec = preview_active_decision(
+        "600000", account="real", price_info={"price": 12.0}, state_path=state_file,
+        ledger=type("L", (), {
+            "list_holdings": lambda self, a: [],
+            "list_trades": lambda self, a, limit=100000: [],
+            "account_summary": lambda self, a: {"cash_cny": 100_000.0},
+        })(),
+        now=now,
+        model_key=ROUTE_B_MODEL_KEY,
+    )
+    assert dec["model"] == ROUTE_B_MODEL_KEY
+    assert dec["verdict"] == "BUY"
+
+
+def test_shadow_p7_4week_tracker_triggers_popup_only_when_below_expectation(monkeypatch, tmp_path):
+    histories = _universe_histories(6, periods=340)
+    monkeypatch.setattr("utils.market_data_provider.get_history_data", lambda s, period, **kw: histories[s])
+
+    def _run_4weeks(live_end_cash: float):
+        popups = []
+        tracker_path = tmp_path / f"tracker_{int(live_end_cash)}.json"
+        alloc_path = tmp_path / f"alloc_{int(live_end_cash)}.json"
+        factor_path = tmp_path / f"factor_{int(live_end_cash)}.json"
+        md_path = tmp_path / f"report_{int(live_end_cash)}.md"
+        json_path = tmp_path / f"report_{int(live_end_cash)}.json"
+        cfg = {"ashare_shadow_model": MODEL_KEY, "ashare_shadow_cycles": 4, "trading_mode": "active_profit"}
+        stocks = [{"symbol": s, "name": s, "market": "a"} for s in sorted(histories)]
+        prices = {s: {"price": 15.0} for s in sorted(histories)}
+        weeks = [
+            # Starting partial Friday (1 session only) -> MUST NOT count as a full weekly cycle
+            datetime(2026, 10, 30, 10, 0, tzinfo=TZ),
+            # Week 1 (3 sessions)
+            datetime(2026, 11, 2, 10, 0, tzinfo=TZ),
+            datetime(2026, 11, 4, 10, 0, tzinfo=TZ),
+            datetime(2026, 11, 6, 10, 0, tzinfo=TZ),
+            # Week 2 (3 sessions)
+            datetime(2026, 11, 9, 10, 0, tzinfo=TZ),
+            datetime(2026, 11, 11, 10, 0, tzinfo=TZ),
+            datetime(2026, 11, 13, 10, 0, tzinfo=TZ),
+            # Week 3 (3 sessions)
+            datetime(2026, 11, 16, 10, 0, tzinfo=TZ),
+            datetime(2026, 11, 18, 10, 0, tzinfo=TZ),
+            datetime(2026, 11, 20, 10, 0, tzinfo=TZ),
+            # Week 4 (Mon, Wed, and Friday 14:56 -> completes 4th full week)
+            datetime(2026, 11, 23, 10, 0, tzinfo=TZ),
+            datetime(2026, 11, 25, 10, 0, tzinfo=TZ),
+            datetime(2026, 11, 27, 14, 56, tzinfo=TZ),
+            # Subsequent round verifies dedup
+            datetime(2026, 11, 30, 10, 0, tzinfo=TZ),
+        ]
+        statuses = []
+        for idx, dt in enumerate(weeks):
+            cash_now = 100_000.0 if idx < 12 else live_end_cash
+            st = run_shadow_p7_round(
+                config=cfg,
+                prices=prices,
+                all_stocks=stocks,
+                real_holdings=[],
+                real_cash=cash_now,
+                real_pending_cash=0.0,
+                real_trades=[],
+                real_actionable=[{"symbol": "600000", "verdict": "BUY", "suggested_alloc_cny": 15000.0, "execution_units": 1000}],
+                real_plan={"status": "optimal", "exit_only": False},
+                now=dt,
+                tracker_path=tracker_path,
+                alloc_state_path=alloc_path,
+                factor_state_path=factor_path,
+                report_md_path=md_path,
+                report_json_path=json_path,
+                history_loader=lambda s: histories[s],
+                notify_fn=lambda title, body: popups.append((title, body)),
+            )
+            statuses.append(st)
+        return statuses, popups, md_path, json_path
+
+    # Case 1: Live Route B underperforms P7 shadow -> triggers exactly 1 popup after 4 full weeks
+    st_bad, pop_bad, md_bad, json_bad = _run_4weeks(live_end_cash=82_000.0)
+    assert st_bad[1]["completed_cycles"] == 0  # partial starting Friday excluded
+    assert st_bad[4]["completed_cycles"] == 1  # Week 1 completes once Week 2 starts
+    assert st_bad[10]["completed_cycles"] == 3 and st_bad[10]["evaluation_done"] is False
+    assert st_bad[11]["completed_cycles"] == 3 and st_bad[11]["evaluation_done"] is False
+    assert st_bad[12]["completed_cycles"] == 4 and st_bad[12]["evaluation_done"] is True
+    assert len(pop_bad) == 1
+    assert "低于预期" in pop_bad[0][0]
+    assert st_bad[13]["evaluation_done"] is True
+    assert len(pop_bad) == 1  # deduplicated
+    assert md_bad.exists() and json_bad.exists()
+    ev_bad = json.loads(json_bad.read_text(encoding="utf-8"))
+    assert ev_bad["below_expectation"] is True
+    assert ev_bad["operation_diff_count"] >= 1
+
+    # Case 2: Live Route B outperforms P7 shadow cleanly -> generates report with 0 popups
+    st_good, pop_good, md_good, json_good = _run_4weeks(live_end_cash=118_000.0)
+    assert st_good[12]["evaluation_done"] is True
+    assert len(pop_good) == 0
+    ev_good = json.loads(json_good.read_text(encoding="utf-8"))
+    assert ev_good["below_expectation"] is False
+    assert ev_good["live_return_pct"] > ev_good["shadow_return_pct"]

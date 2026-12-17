@@ -434,10 +434,18 @@ def run_monitor_round():
     prices = fetch_sina_prices(all_symbols)
     log.info(f"获取到 {len(prices)} 只标的价格")
     from services.ashare_allocation import (
-        enabled as portfolio_enabled, is_ashare, prepare_account_plan, preview_active_decision,
+        ROUTE_B_MEMBERSHIP_POLICY,
+        active_model_key,
+        enabled as portfolio_enabled,
+        is_ashare,
+        prepare_account_plan,
+        preview_active_decision,
+        shadow_model_key,
     )
     use_portfolio = portfolio_enabled(config)
+    primary_model = active_model_key(config)
     portfolio_errors = {}
+    real_plan = None
     if use_portfolio:
         exits = set()
         for account in ("real", "committee"):
@@ -454,12 +462,15 @@ def run_monitor_round():
                     cash=account_summary.get("cash_cny", 0),
                     pending_cash=account_summary.get("t2_pending_cash_cny", 0),
                     prices=prices, factors=behavioral_factors,
-                    trading_mode=config.get("trading_mode", DEFAULT_TRADING_MODE))
+                    trading_mode=config.get("trading_mode", DEFAULT_TRADING_MODE),
+                    model_key=primary_model)
+                if account == "real":
+                    real_plan = plan
                 exits.update(s for s, o in (plan or {}).get("orders", {}).items()
                              if not o.get("selected") and o.get("remaining_units", 0) < 0)
             except Exception as exc:
                 log.warning("A股组合计划暂停 %s: %s", account, type(exc).__name__)
-                portfolio_errors[account] = {"model": "ashare_transaction_cost_regularized_v1",
+                portfolio_errors[account] = {"model": primary_model,
                     "verdict": "WAIT", "units": 0, "alloc_cny": 0, "reason": "portfolio_plan_unavailable"}
         # Release existing positions before using their actual cash for entries.
         all_stocks = sorted(all_stocks, key=lambda s: s["symbol"] not in exits)
@@ -557,10 +568,10 @@ def run_monitor_round():
             hk_spatio_factor=hk_spatio_factors.get(normalize_hk_symbol(sym)),
             price_info=price_info,
             portfolio_decision=(portfolio_errors.get("real") or preview_active_decision(
-                sym, account="real", price_info=price_info, ledger=ledger)
+                sym, account="real", price_info=price_info, ledger=ledger, model_key=primary_model)
                 if use_portfolio and is_ashare(stock) else None),
             shadow_portfolio_decision=(portfolio_errors.get("committee") or preview_active_decision(
-                sym, account="committee", price_info=price_info, ledger=ledger)
+                sym, account="committee", price_info=price_info, ledger=ledger, model_key=primary_model)
                 if use_portfolio and is_ashare(stock) else None),
         )
         if isinstance(result, dict):
@@ -738,8 +749,7 @@ def run_monitor_round():
         monitor_action_email_enabled=action_email_enabled,
     )
     if use_portfolio:
-        from core.transaction_cost_portfolio import MODEL_KEY
-        window_snapshot["allocation_model"] = MODEL_KEY
+        window_snapshot["allocation_model"] = primary_model
     write_monitor_window_snapshot(window_snapshot)
 
     # 4. 写报告
@@ -764,6 +774,41 @@ def run_monitor_round():
                 )
         except Exception as e:
             log.warning(f"双账户收盘/PnL快照失败: {e}")
+
+    # 4.5 隔离 P7 4周影子运行与自动复核对比（绝不改动实盘账户）
+    if use_portfolio and ledger is not None and shadow_model_key(config) and not (
+        real_plan is None and "real" not in portfolio_errors
+    ):
+        try:
+            from services.shadow_p7_tracker import run_shadow_p7_round
+            real_summary_now = ledger.account_summary("real")
+            real_holdings_now = ledger.list_holdings("real")
+            real_trades_now = ledger.list_trades("real", limit=100000)
+            shadow_status = run_shadow_p7_round(
+                config=config,
+                prices=prices,
+                all_stocks=all_stocks,
+                real_holdings=real_holdings_now,
+                real_cash=float(real_summary_now.get("cash_cny", cash) or 0.0),
+                real_pending_cash=float(real_summary_now.get("t2_pending_cash_cny", t2_pending_cash) or 0.0),
+                real_trades=real_trades_now,
+                real_actionable=actionable,
+                real_plan=real_plan,
+                now=round_dt,
+                notify_fn=send_windows_toast,
+            )
+            if shadow_status.get("enabled"):
+                log.info(
+                    "影子P7对照 [%s]: 周期 %s/%s, B=%.0f vs P7=%.0f, 差异=%s",
+                    shadow_status.get("iso_week"),
+                    shadow_status.get("completed_cycles"),
+                    shadow_status.get("target_cycles"),
+                    shadow_status.get("live_equity", 0),
+                    shadow_status.get("shadow_equity", 0),
+                    shadow_status.get("operation_diff_count"),
+                )
+        except Exception as exc:  # noqa: BLE001
+            log.warning("影子P7对照轮次跳过: %s: %s", type(exc).__name__, exc)
 
     # 5. 通知
     if actionable and action_email_enabled:
@@ -883,9 +928,21 @@ def run_monitor_round():
 def main():
     """主入口：循环执行监控"""
     log.info("=== OpenInvest 盘中监控启动 ===")
-    from services.ashare_allocation import MEMBERSHIP_POLICY, enabled
-    from core.transaction_cost_portfolio import MODEL_KEY
-    log.info("A股仓位引擎: %s", f"{MODEL_KEY} / {MEMBERSHIP_POLICY}" if enabled() else "legacy")
+    from core.transaction_cost_portfolio import ROUTE_B_MODEL_KEY
+    from services.ashare_allocation import (
+        MEMBERSHIP_POLICY,
+        ROUTE_B_MEMBERSHIP_POLICY,
+        active_model_key,
+        enabled,
+        shadow_model_key,
+    )
+    current_model = active_model_key()
+    current_policy = ROUTE_B_MEMBERSHIP_POLICY if current_model == ROUTE_B_MODEL_KEY else MEMBERSHIP_POLICY
+    log.info(
+        "A股仓位引擎: %s (shadow=%s)",
+        f"{current_model} / {current_policy}" if enabled() else "legacy",
+        shadow_model_key() or "off",
+    )
     log.info(f"交易时间: {TRADING_START}-{LUNCH_START}, {LUNCH_END}-{TRADING_END}, 间隔: {INTERVAL_MINUTES}分钟")
     from jobs.market_monitor_common import load_crawler_settings
     news_interval = max(1, int(load_crawler_settings().get("news_frequency_minutes", 10)))
