@@ -184,6 +184,7 @@ def test_slow_monitor_round_rechecks_exits_before_publishing(monkeypatch, refres
     ledger.new_analysis_id.side_effect = lambda symbol, source: "test:" + symbol
     monkeypatch.setattr(accounts, "AccountLedger", lambda: ledger)
     config = {"holdings": stocks, "watchlist": [], "cash": 1000, "total_assets": 10000,
+              "ashare_allocation_model": MODEL_KEY,
               "monitor_action_email_enabled": False}
     monkeypatch.setattr(runtime, "load_config", lambda: config)
     monkeypatch.setattr(common, "load_crawler_settings", lambda: {"frequency_minutes": 4,
