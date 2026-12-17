@@ -72,6 +72,42 @@ def _valuation_session(moment: datetime) -> str:
     return str(s.date())
 
 
+def _t2_settle_date(session_date: str) -> str:
+    try:
+        from db.account_ledger import _settlement_date
+        return _settlement_date(session_date, sessions=2, calendar_code="XHKG")
+    except Exception:
+        return session_date
+
+
+def invalidate_shadow_tracker_if_model_changed(
+    *,
+    primary_model: str,
+    shadow_model: Optional[str],
+    tracker_path: Path = SHADOW_P7_TRACKER_PATH,
+    now: Optional[datetime] = None,
+) -> bool:
+    if os.getenv("PYTEST_CURRENT_TEST") and tracker_path == SHADOW_P7_TRACKER_PATH:
+        tracker_path = Path(tempfile.gettempdir()) / "openinvest_pytest_shadow_p7" / tracker_path.name
+    if not tracker_path.exists():
+        return False
+    try:
+        state = json.loads(tracker_path.read_text(encoding="utf-8"))
+    except Exception:
+        return False
+    if not isinstance(state, dict) or not state.get("initialized") or state.get("invalidated_reason"):
+        return False
+    expected_primary = state.get("primary_model") or ROUTE_B_MODEL_KEY
+    expected_shadow = state.get("shadow_model") or MODEL_KEY
+    if (not shadow_model or primary_model == shadow_model
+            or primary_model != expected_primary or shadow_model != expected_shadow):
+        state["invalidated_reason"] = "model_binding_changed"
+        state["invalidated_at"] = _local(now).isoformat(timespec="seconds")
+        atomic_write_json(tracker_path, state)
+        return True
+    return False
+
+
 def load_shadow_holding_symbols(tracker_path: Path = SHADOW_P7_TRACKER_PATH) -> List[str]:
     if os.getenv("PYTEST_CURRENT_TEST") and tracker_path == SHADOW_P7_TRACKER_PATH:
         tracker_path = Path(tempfile.gettempdir()) / "openinvest_pytest_shadow_p7" / tracker_path.name
@@ -315,7 +351,12 @@ def _execute_shadow_fills(
         held = _safe_float(h_obj.get("units")) if h_obj else 0.0
         if side < 0:
             sellable = max(0.0, held - bought_today.get(sym, 0.0))
-            qty = enforce_ashare_order_qty(sym, -1, min(raw_units, int(math.floor(sellable + 1e-6))), held)
+            allow_odd = bool((item.get("portfolio_optimizer") or {}).get("allow_odd_lot_exit"))
+            req_sell = min(raw_units, int(math.floor(sellable + 1e-6)))
+            if allow_odd and not sym.startswith(("688", "689")) and abs(req_sell - sellable) < 1e-6:
+                qty = req_sell
+            else:
+                qty = enforce_ashare_order_qty(sym, -1, req_sell, held)
             if qty <= 0 or h_obj is None:
                 continue
             fill_px = px * (1.0 - PARAMETERS.slippage_rate)
@@ -491,17 +532,6 @@ def run_shadow_p7_round(
     gate_contexts_by_symbol: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """Advance the isolated P7 shadow portfolio by one monitor round and check 4-week milestone."""
-    cur_shadow = shadow_model_key(config)
-    cur_primary = active_model_key(config)
-    if not cur_shadow:
-        return {"enabled": False}
-    if cur_primary == cur_shadow:
-        return {
-            "enabled": False,
-            "paused_reason": "primary_matches_shadow",
-            "current_primary_model": cur_primary,
-            "shadow_model": cur_shadow,
-        }
     if os.getenv("PYTEST_CURRENT_TEST") and tracker_path == SHADOW_P7_TRACKER_PATH:
         tmp_dir = Path(tempfile.gettempdir()) / "openinvest_pytest_shadow_p7"
         tracker_path = tmp_dir / tracker_path.name
@@ -516,19 +546,51 @@ def run_shadow_p7_round(
     target_cycles = max(1, int(config.get("ashare_shadow_cycles", 4) or 4))
     trading_mode = normalize_trading_mode(config.get("trading_mode", DEFAULT_TRADING_MODE))
 
+    cur_shadow = shadow_model_key(config)
+    cur_primary = active_model_key(config)
     if tracker_path.exists():
         state = json.loads(tracker_path.read_text(encoding="utf-8"))
     else:
         state = {}
 
-    if state.get("initialized"):
+    if not cur_shadow:
+        if state.get("initialized") and not state.get("invalidated_reason"):
+            state["invalidated_reason"] = "shadow_disabled"
+            state["invalidated_at"] = moment.isoformat(timespec="seconds")
+            atomic_write_json(tracker_path, state)
+        return {"enabled": False}
+    if cur_primary == cur_shadow:
+        if state.get("initialized") and not state.get("invalidated_reason"):
+            state["invalidated_reason"] = "model_binding_changed"
+            state["invalidated_at"] = moment.isoformat(timespec="seconds")
+            atomic_write_json(tracker_path, state)
+        return {
+            "enabled": False,
+            "paused_reason": "primary_matches_shadow",
+            "current_primary_model": cur_primary,
+            "shadow_model": cur_shadow,
+        }
+
+    if state.get("initialized") and state.get("invalidated_reason"):
+        log.warning("影子 P7 先前周期因 %s 失效，现按当前配置重置基线重新开始 4 周对照", state.get("invalidated_reason"))
+        state = {}
+        for stale_path in (alloc_state_path, factor_state_path):
+            try:
+                if Path(stale_path).exists():
+                    Path(stale_path).unlink()
+            except OSError:
+                pass
+    elif state.get("initialized"):
         expected_primary = state.get("primary_model") or ROUTE_B_MODEL_KEY
         expected_shadow = state.get("shadow_model") or MODEL_KEY
         if cur_primary != expected_primary or cur_shadow != expected_shadow:
             log.warning(
-                "影子 P7 模型绑定变化，暂停本次对照: primary %s->%s, shadow %s->%s",
+                "影子 P7 模型绑定变化，暂停并作废当前对照周期: primary %s->%s, shadow %s->%s",
                 expected_primary, cur_primary, expected_shadow, cur_shadow,
             )
+            state["invalidated_reason"] = "model_binding_changed"
+            state["invalidated_at"] = moment.isoformat(timespec="seconds")
+            atomic_write_json(tracker_path, state)
             return {
                 "enabled": False,
                 "paused_reason": "model_binding_changed",
@@ -571,6 +633,7 @@ def run_shadow_p7_round(
                 "target_cycles": target_cycles,
                 "evaluation_done": False,
             }
+        init_pending = round(max(0.0, _safe_float(real_pending_cash)), 4)
         state = {
             "version": 1,
             "initialized": True,
@@ -581,7 +644,8 @@ def run_shadow_p7_round(
             "initial_equity": round(init_eq, 4),
             "initial_trade_cursor": max((int(t.get("id", 0)) for t in norm_trades), default=0),
             "shadow_cash": round(max(0.0, _safe_float(real_cash)), 4),
-            "shadow_pending_cash": round(max(0.0, _safe_float(real_pending_cash)), 4),
+            "shadow_pending_cash": init_pending,
+            "shadow_pending_settle_date": _t2_settle_date(session) if init_pending > 0 else "",
             "shadow_holdings": norm_holdings,
             "shadow_trades": norm_trades,
             "last_known_prices": dict(last_known_prices),
@@ -599,11 +663,19 @@ def run_shadow_p7_round(
     else:
         state["last_known_prices"] = dict(last_known_prices)
         cur_shadow_pending = max(0.0, _safe_float(state.get("shadow_pending_cash")))
-        cur_real_pending = max(0.0, _safe_float(real_pending_cash))
-        if cur_shadow_pending > 0 and cur_real_pending < cur_shadow_pending:
-            settled = cur_shadow_pending - cur_real_pending
-            state["shadow_pending_cash"] = round(cur_real_pending, 4)
-            state["shadow_cash"] = round(_safe_float(state.get("shadow_cash")) + settled, 4)
+        if cur_shadow_pending > 0:
+            settle_date = str(state.get("shadow_pending_settle_date") or "") or _t2_settle_date(
+                str(state.get("start_date") or session)
+            )
+            cur_real_pending = max(0.0, _safe_float(real_pending_cash))
+            if session >= settle_date:
+                state["shadow_cash"] = round(_safe_float(state.get("shadow_cash")) + cur_shadow_pending, 4)
+                state["shadow_pending_cash"] = 0.0
+                state["shadow_pending_settle_date"] = ""
+            elif cur_real_pending < cur_shadow_pending:
+                settled = cur_shadow_pending - cur_real_pending
+                state["shadow_pending_cash"] = round(cur_real_pending, 4)
+                state["shadow_cash"] = round(_safe_float(state.get("shadow_cash")) + settled, 4)
 
     iso_week = _iso_week_label(session)
     active_weeks = list(state.get("active_weeks") or [])
@@ -776,7 +848,10 @@ def run_shadow_p7_round(
     if pre_missing_symbols:
         shadow_round_ok = False
 
-    if shadow_round_ok and open_now:
+    live_round_ok = isinstance(real_plan, dict) and not real_plan.get("exit_only")
+    comparison_round_ok = bool(shadow_round_ok) and bool(live_round_ok)
+
+    if comparison_round_ok and open_now:
         if iso_week not in active_weeks:
             active_weeks.append(iso_week)
         cur_sessions = week_sessions.setdefault(iso_week, [])
@@ -794,14 +869,14 @@ def run_shadow_p7_round(
     if open_now and shadow_actionable:
         if shadow_round_ok:
             _execute_shadow_fills(state, shadow_actionable, prices, session, moment)
-        elif shadow_plan is not None and shadow_plan.get("exit_only"):
-            exit_sells = [
+        elif shadow_plan is not None:
+            legal_sells = [
                 a for a in shadow_actionable
                 if str(a.get("verdict") or "").upper() in {"SELL", "TRIM"}
                 and _fresh_price(prices.get(str(a.get("symbol") or "").upper()), moment=moment) > 0
             ]
-            if exit_sells:
-                _execute_shadow_fills(state, exit_sells, prices, session, moment)
+            if legal_sells:
+                _execute_shadow_fills(state, legal_sells, prices, session, moment)
 
     live_eq, live_missing = _portfolio_equity_with_status(
         real_holdings, real_cash, real_pending_cash, prices,
@@ -812,7 +887,7 @@ def run_shadow_p7_round(
         prices, last_known_prices=last_known_prices, now=moment,
     )
     missing_price_symbols = sorted(set(live_missing) | set(shadow_missing) | set(missing_order_symbols))
-    nav_complete = bool(shadow_round_ok) and not missing_price_symbols
+    nav_complete = bool(comparison_round_ok) and not missing_price_symbols
     init_eq = max(1e-6, _safe_float(state["initial_equity"], live_eq))
     existing_nav = state["daily_nav"].get(session)
     if not (isinstance(existing_nav, dict) and not existing_nav.get("incomplete") and not nav_complete):
@@ -830,7 +905,7 @@ def run_shadow_p7_round(
     state["live_trade_count_since_start"] = sum(
         1 for t in real_trades if int(t.get("id", 0)) > init_cursor
     )
-    if real_plan is None or real_plan.get("exit_only"):
+    if not live_round_ok and open_now:
         state["live_plan_errors"] = int(state.get("live_plan_errors", 0)) + 1
 
     live_sig = _action_signature(real_actionable)

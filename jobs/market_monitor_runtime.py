@@ -843,6 +843,15 @@ def run_monitor_round():
             log.warning(f"双账户收盘/PnL快照失败: {e}")
 
     # 4.5 隔离 P7 4周影子运行与自动复核对比（绝不改动实盘账户）
+    try:
+        from services.shadow_p7_tracker import invalidate_shadow_tracker_if_model_changed
+        invalidate_shadow_tracker_if_model_changed(
+            primary_model=primary_model if use_portfolio else "__portfolio_disabled__",
+            shadow_model=shadow_model_key(config),
+            now=datetime.now(),
+        )
+    except Exception:
+        pass
     if (
         use_portfolio
         and ledger is not None

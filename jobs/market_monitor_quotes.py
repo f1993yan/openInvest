@@ -354,16 +354,26 @@ def build_behavioral_factor_context(
     previous_targets = dict(previous.get("targets") or {})
     scheduled_policy = previous.get("activation_policy") == "next_trading_session"
     model_changed = bool(previous.get("model")) and previous.get("model") != effective_model
-    refresh_targets = model_changed or (
-        not scheduled_policy
-        and (not previous_targets or not previous_date or sessions_since >= BEHAVIORAL_REBALANCE_SESSIONS)
-    )
-    if refresh_targets and (set(histories) != set(symbols) or any(
-        (t.get("selected") or t.get("retention_rank")) and s in symbols and assessments[s].reason == "insufficient_history"
-        for s, t in previous_targets.items() if s in assessments
-    )):
-        log.warning("因子输入不完整；保留已生效目标")
-        refresh_targets = False
+    if model_changed:
+        if set(histories) != set(symbols):
+            log.warning(
+                "模型切换 %s -> %s 时因子输入不完整；拒绝沿用旧模型名单",
+                previous.get("model"),
+                effective_model,
+            )
+            return {}
+        refresh_targets = True
+    else:
+        refresh_targets = (
+            not scheduled_policy
+            and (not previous_targets or not previous_date or sessions_since >= BEHAVIORAL_REBALANCE_SESSIONS)
+        )
+        if refresh_targets and (set(histories) != set(symbols) or any(
+            (t.get("selected") or t.get("retention_rank")) and s in symbols and assessments[s].reason == "insufficient_history"
+            for s, t in previous_targets.items() if s in assessments
+        )):
+            log.warning("因子输入不完整；保留已生效目标")
+            refresh_targets = False
     state_semantics = {
         "selection_scope": "factor_model_target_portfolio",
         "represents_account_holdings": False,

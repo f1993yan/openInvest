@@ -190,12 +190,14 @@ def reconcile_plan(plan: dict, trades: list[dict], holdings: list[dict]) -> dict
     """Consume fills by ledger id, never infer new buys from a cash increase."""
     cursor = int(plan.get("trade_cursor", 0))
     rows = sorted((t for t in trades if int(t.get("id", 0)) > cursor), key=lambda t: int(t.get("id", 0)))
+    filled_by_symbol: dict[str, float] = {}
     for trade in rows:
         symbol = str(trade.get("symbol") or "").upper()
+        signed = _number(trade.get("units")) * (1 if str(trade.get("direction")).upper() == "BUY" else -1)
+        filled_by_symbol[symbol] = filled_by_symbol.get(symbol, 0.0) + signed
         order = plan.get("orders", {}).get(symbol)
         if order:
             remaining = _number(order.get("remaining_units"))
-            signed = _number(trade.get("units")) * (1 if str(trade.get("direction")).upper() == "BUY" else -1)
             if remaining*signed > 0:
                 order["remaining_units"] = math.copysign(max(0, abs(remaining)-abs(signed)), remaining)
             elif remaining*signed < 0:
@@ -203,15 +205,16 @@ def reconcile_plan(plan: dict, trades: list[dict], holdings: list[dict]) -> dict
                 order["cancel_reason"] = "manual_opposite_trade" if trade.get("source") == "user_explicit" else "opposite_trade"
         cursor = max(cursor, int(trade.get("id", 0)))
     plan["trade_cursor"] = cursor
-    # Inventory changes without ledger fills (e.g. import or corporate action)
-    # invalidate that order instead of silently rebuilding a directional trade.
+    # Inventory changes not explained by net ledger fills (e.g. manual holding edit
+    # in the same interval as a partial fill) invalidate that order cleanly.
     previous = plan.get("observed_units", {})
     actual = {str(h["symbol"]).upper(): _number(h.get("units")) for h in holdings}
-    touched = {str(t.get("symbol") or "").upper() for t in rows}
     for s, order in plan.get("orders", {}).items():
-        if s in previous and s not in touched and abs(actual.get(s, 0)-previous[s]) > 0.001:
-            order["remaining_units"] = 0
-            order["cancel_reason"] = "inventory_changed_outside_plan"
+        if s in previous and abs(_number(order.get("remaining_units"))) > 0.001:
+            expected_units = previous[s] + filled_by_symbol.get(s, 0.0)
+            if abs(actual.get(s, 0.0) - expected_units) > 0.001:
+                order["remaining_units"] = 0
+                order["cancel_reason"] = "inventory_changed_outside_plan"
     plan["observed_units"] = actual
     return plan
 
@@ -264,18 +267,19 @@ def prepare_account_plan(
             risk_error = "factor_unavailable_for_portfolio"
         if len(selected) > ENTRY_COUNT:
             raise ValueError("invalid_top4_membership")
+        from utils.market_data_provider import quote_is_stale
         symbols = sorted(selected | held_symbols)
         used_prices = {}
         for s, h in positions.items():
             if _number(h.get("units")) <= 0:
                 continue
             price = _number((prices.get(s) or {}).get("price"))
-            if price <= 0 or (prices.get(s) or {}).get("is_stale"):
+            if price <= 0 or quote_is_stale(prices.get(s) or {}, now=moment, require_timestamp=False):
                 raise ValueError("held_security_price_missing")
             used_prices[s] = price
         for s in symbols:
             price = _number((prices.get(s) or {}).get("price"))
-            if price <= 0 or (prices.get(s) or {}).get("is_stale"):
+            if price <= 0 or quote_is_stale(prices.get(s) or {}, now=moment, require_timestamp=False):
                 raise ValueError("target_security_price_missing")
             used_prices[s] = price
         cash = max(0, _number(cash))
