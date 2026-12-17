@@ -179,6 +179,7 @@ class CommitteeResponse(BaseModel):
     entry_exit_points: Dict[str, Any] = Field(default_factory=dict)
     position_exit_policy: Dict[str, Any] = Field(default_factory=dict)
     right_side_trend_gate: Dict[str, Any] = Field(default_factory=dict)
+    gate_context: Dict[str, Any] = Field(default_factory=dict)
     optimizer_review: str = ""
     decision_mode: str = ""
     decision_synthesis: Dict[str, Any] = Field(default_factory=dict)
@@ -1078,6 +1079,31 @@ def run_committee_direct(req: CommitteeRequest) -> CommitteeResponse:
                 expected_return_pct=opt.expected_return_pct,
             )
 
+            right_side_gate_ctx = {
+                "metrics": dict(metrics or {}),
+                "regime_brief": regime_brief or "",
+                "entry_exit_points": entry_exit_plan.as_dict(),
+                "conditional_return_stats": (
+                    conditional_return_stats.as_dict()
+                    if hasattr(conditional_return_stats, "as_dict")
+                    else (
+                        dict(conditional_return_stats)
+                        if isinstance(conditional_return_stats, dict)
+                        else (
+                            {
+                                "q80_return_pct": getattr(conditional_return_stats, "q80_return_pct", 0.0),
+                                "q20_return_pct": getattr(conditional_return_stats, "q20_return_pct", 0.0),
+                                "cvar_95_loss_pct": getattr(conditional_return_stats, "cvar_95_loss_pct", 0.0),
+                            }
+                            if conditional_return_stats is not None
+                            else None
+                        )
+                    )
+                ),
+                "quant_view": report.quant_view or "",
+                "risk_view": report.risk_view or "",
+                "cio_memo": c_memo,
+            }
             right_side_gate = evaluate_right_side_trend_gate(
                 metrics=metrics,
                 regime_brief=regime_brief,
@@ -1197,6 +1223,7 @@ def run_committee_direct(req: CommitteeRequest) -> CommitteeResponse:
                 "entry_exit_plan": entry_exit_plan,
                 "position_exit_policy": {},
                 "right_side_gate": right_side_gate,
+                "gate_context": right_side_gate_ctx,
                 "optimizer_review": optimizer_review,
                 "decision_mode": decision_mode,
                 "decision_synthesis": decision_synthesis,
@@ -1339,6 +1366,7 @@ def run_committee_direct(req: CommitteeRequest) -> CommitteeResponse:
             entry_exit_points=real_res["entry_exit_plan"].as_dict(),
             position_exit_policy={},
             right_side_trend_gate=real_res["right_side_gate"].as_dict(),
+            gate_context=real_res.get("gate_context") or {},
             optimizer_review=real_res["optimizer_review"],
             decision_mode=real_res["decision_mode"],
             decision_synthesis=real_res["decision_synthesis"].as_dict(),

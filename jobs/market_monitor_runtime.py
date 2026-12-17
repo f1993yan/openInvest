@@ -687,6 +687,21 @@ def run_monitor_round():
         time.sleep(1)
 
     # Early symbols may have aged while later symbols were analysed.
+    try:
+        latest_config = load_config()
+        if isinstance(latest_config, dict) and latest_config:
+            latest_use_portfolio = portfolio_enabled(latest_config)
+            latest_primary_model = active_model_key(latest_config)
+        else:
+            latest_config = config
+            latest_use_portfolio = use_portfolio
+            latest_primary_model = primary_model
+    except Exception:
+        latest_config = config
+        latest_use_portfolio = use_portfolio
+        latest_primary_model = primary_model
+    recheck_expected_model = latest_primary_model if latest_use_portfolio else "__portfolio_disabled__"
+
     portfolio_results = [r for r in results if r.get("portfolio_optimizer") and r.get("success")]
     _refresh_stale_prices(prices, [r["symbol"] for r in portfolio_results])
     stocks_by_symbol = {s["symbol"]: s for s in all_stocks}
@@ -695,7 +710,7 @@ def run_monitor_round():
         stock = stocks_by_symbol[sym]
         _recheck_portfolio_result(result, price_info=prices.get(sym) or {}, ledger=ledger,
             is_holding=_safe_num(stock.get("units")) > 0 or _safe_num(stock.get("position_pct")) > 0,
-            expected_model=primary_model)
+            expected_model=recheck_expected_model)
         result.update(apply_limit_up_guard(result, price_info=prices.get(sym) or {}))
         if ledger is not None:
             try:
@@ -703,6 +718,9 @@ def run_monitor_round():
                                        trade_date=datetime.now().date().isoformat())
             except Exception as exc:
                 log.warning("真实账户决策记录失败 %s: %s", sym, type(exc).__name__)
+    config = latest_config
+    use_portfolio = latest_use_portfolio
+    primary_model = latest_primary_model
 
     # 3. 组合级提醒优化：现金预算 + 交易约束 + LLM/点位质量
     cash_refresh_failed = False
@@ -716,17 +734,29 @@ def run_monitor_round():
             fresh_holdings = ledger.list_holdings("real")
             if not isinstance(fresh_holdings, list):
                 raise RuntimeError("invalid_holdings_list")
-            fresh_units = {
-                str(h.get("symbol") or "").upper(): _safe_num(h.get("units"))
+            fresh_by_symbol = {
+                str(h.get("symbol") or "").upper(): h
                 for h in fresh_holdings
                 if isinstance(h, dict) and h.get("symbol")
             }
-            all_stocks = [
-                {**s, "units": fresh_units.get(str(s.get("symbol") or "").upper(), 0.0)}
-                if str(s.get("market") or "a").lower() == "a"
-                else s
-                for s in all_stocks
-            ]
+            updated_stocks = []
+            for s in all_stocks:
+                if str(s.get("market") or "a").lower() == "a":
+                    sym_u = str(s.get("symbol") or "").upper()
+                    fh = fresh_by_symbol.get(sym_u)
+                    new_units = _safe_num(fh.get("units")) if fh else 0.0
+                    if new_units > 0:
+                        new_cost = _safe_num(fh.get("avg_cost") or fh.get("cost_basis") or fh.get("cost") or s.get("cost"))
+                        mark_px = _safe_num((prices.get(sym_u) or prices.get(s.get("symbol")) or {}).get("price")) or new_cost
+                        new_pos_pct = round((new_units * mark_px) / total_assets * 100.0, 2) if total_assets > 0 else 0.0
+                    else:
+                        new_units = 0.0
+                        new_pos_pct = 0.0
+                        new_cost = 0.0
+                    updated_stocks.append({**s, "units": new_units, "position_pct": new_pos_pct, "cost": new_cost})
+                else:
+                    updated_stocks.append(s)
+            all_stocks = updated_stocks
         except Exception as exc:
             cash_refresh_failed = True
             log.warning("组合筛选前刷新账本余额失败，本轮暂停新增买入提醒: %s", type(exc).__name__)
@@ -760,7 +790,7 @@ def run_monitor_round():
 
     real_holding_symbols = {
         str(h.get("symbol", "")).upper()
-        for h in holdings
+        for h in all_stocks
         if h.get("symbol") and (_safe_num(h.get("position_pct")) > 0 or _safe_num(h.get("units")) > 0)
     }
 
@@ -827,6 +857,11 @@ def run_monitor_round():
                 for r in results
                 if r and r.get("success") and r.get("right_side_trend_gate")
             }
+            gate_contexts_ = {
+                str(r["symbol"]).upper(): r.get("gate_context")
+                for r in results
+                if r and r.get("success") and isinstance(r.get("gate_context"), dict) and r.get("gate_context")
+            }
             shadow_status = run_shadow_p7_round(
                 config=config,
                 prices=prices,
@@ -841,6 +876,7 @@ def run_monitor_round():
                 notify_fn=send_windows_toast,
                 prefetched_histories=round_histories or None,
                 entry_gates_by_symbol=entry_gates_,
+                gate_contexts_by_symbol=gate_contexts_ or None,
             )
             if shadow_status.get("enabled"):
                 log.info(

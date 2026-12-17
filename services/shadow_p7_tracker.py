@@ -22,10 +22,12 @@ import math
 import os
 from pathlib import Path
 import tempfile
-from typing import Any, Callable, Dict, List, Optional
+from types import SimpleNamespace
+from typing import Any, Callable, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 
 from core.ashare_behavioral_factor import LEGACY_MODEL_KEY
+from core.right_side_trend_gate import evaluate_right_side_trend_gate
 from core.transaction_cost_portfolio import (
     MODEL_KEY, PARAMETERS, enforce_ashare_order_qty,
 )
@@ -82,13 +84,15 @@ def _count_completed_cycles(
     return completed
 
 
-def _portfolio_equity(
+def _portfolio_equity_with_status(
     holdings: List[Dict[str, Any]],
     cash: float,
     pending_cash: float,
     prices: Dict[str, Dict[str, Any]],
-) -> float:
+    last_known_prices: Optional[Dict[str, float]] = None,
+) -> Tuple[float, List[str]]:
     total = max(0.0, _safe_float(cash)) + max(0.0, _safe_float(pending_cash))
+    missing_symbols: List[str] = []
     for h in holdings:
         units = _safe_float(h.get("units"))
         if units <= 0:
@@ -96,9 +100,80 @@ def _portfolio_equity(
         sym = str(h.get("symbol") or "").upper()
         px = _safe_float((prices.get(sym) or {}).get("price"))
         if px <= 0:
-            px = _safe_float(h.get("avg_cost") or h.get("cost_basis") or h.get("cost"))
+            missing_symbols.append(sym)
+            last_px = _safe_float((last_known_prices or {}).get(sym))
+            px = last_px if last_px > 0 else _safe_float(h.get("avg_cost") or h.get("cost_basis") or h.get("cost"))
         total += units * px
+    return total, sorted(set(missing_symbols))
+
+
+def _portfolio_equity(
+    holdings: List[Dict[str, Any]],
+    cash: float,
+    pending_cash: float,
+    prices: Dict[str, Dict[str, Any]],
+    last_known_prices: Optional[Dict[str, float]] = None,
+) -> float:
+    total, _ = _portfolio_equity_with_status(
+        holdings, cash, pending_cash, prices, last_known_prices=last_known_prices,
+    )
     return total
+
+
+def _metrics_from_history(df: Any, current_price: float = 0.0) -> Optional[Dict[str, Any]]:
+    if df is None or getattr(df, "empty", True):
+        return None
+    cols = {str(c).lower(): c for c in getattr(df, "columns", [])}
+    close_col = cols.get("close")
+    if close_col is None:
+        return None
+    close = df[close_col].dropna().astype(float)
+    if len(close) < 20:
+        return None
+    px = current_price if current_price > 0 else float(close.iloc[-1])
+    ma20 = float(close.tail(20).mean())
+    ma120 = float(close.tail(120).mean()) if len(close) >= 120 else float(close.mean())
+    ref_px = float(close.iloc[-31]) if len(close) >= 31 else float(close.iloc[0])
+    ret30 = (float(close.iloc[-1]) / ref_px - 1.0) if ref_px > 0 else 0.0
+    delta = close.diff()
+    gain = float(delta.clip(lower=0.0).tail(14).mean() or 0.0)
+    loss = float((-delta.clip(upper=0.0)).tail(14).mean() or 0.0)
+    if loss > 0:
+        rsi14 = 100.0 - 100.0 / (1.0 + gain / loss)
+    elif gain > 0:
+        rsi14 = 100.0
+    else:
+        rsi14 = 50.0
+    rvol = 1.0
+    vol_col = cols.get("volume")
+    if vol_col is not None:
+        vol = df[vol_col].dropna().astype(float)
+        if len(vol) >= 20:
+            vmean = float(vol.tail(20).mean() or 0.0)
+            if vmean > 0:
+                rvol = float(vol.iloc[-1]) / vmean
+    atr_pct = 2.0
+    high_col = cols.get("high")
+    low_col = cols.get("low")
+    if high_col is not None and low_col is not None:
+        high = df[high_col].astype(float)
+        low = df[low_col].astype(float)
+        atr_val = float(((high - low) / close.replace(0.0, float("nan")) * 100.0).dropna().tail(14).mean() or 0.0)
+        if atr_val > 0:
+            atr_pct = atr_val
+    else:
+        ret_std = float(close.pct_change().abs().dropna().tail(14).mean() or 0.0) * 100.0
+        if ret_std > 0:
+            atr_pct = ret_std
+    return {
+        "ma20": ma20,
+        "ma120": ma120,
+        "current_price": px,
+        "return_30d": ret30,
+        "rsi14": rsi14,
+        "rvol": rvol,
+        "atr_pct": atr_pct,
+    }
 
 
 def _normalize_holdings(holdings: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -266,7 +341,10 @@ def evaluate_4week_comparison(
     """Compare 4-week live Route B vs isolated P7 shadow and write comparison reports."""
     init_eq = max(1e-6, _safe_float(state.get("initial_equity"), 1.0))
     daily_nav = state.get("daily_nav") or {}
-    dates = sorted(daily_nav)
+    all_dates = sorted(daily_nav)
+    complete_dates = [d for d in all_dates if not (daily_nav[d] or {}).get("incomplete")]
+    dates = complete_dates if complete_dates else all_dates
+    incomplete_days = sum(1 for d in all_dates if (daily_nav[d] or {}).get("incomplete"))
     live_curve = [init_eq] + [_safe_float(daily_nav[d]["live_equity"], init_eq) for d in dates]
     shadow_curve = [init_eq] + [_safe_float(daily_nav[d]["shadow_equity"], init_eq) for d in dates]
 
@@ -314,6 +392,7 @@ def evaluate_4week_comparison(
         "shadow_trades": shadow_trades,
         "operation_diff_count": len(diffs),
         "live_plan_errors": live_errors,
+        "incomplete_days": incomplete_days,
         "below_expectation": below_expectation,
         "reasons": reasons,
     }
@@ -372,6 +451,7 @@ def run_shadow_p7_round(
     prefetched_histories: Optional[Dict[str, Any]] = None,
     entry_gates_by_symbol: Optional[Dict[str, Dict[str, Any]]] = None,
     entry_gate_fn: Optional[Callable[[str], bool]] = None,
+    gate_contexts_by_symbol: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """Advance the isolated P7 shadow portfolio by one monitor round and check 4-week milestone."""
     if not shadow_model_key(config):
@@ -394,10 +474,22 @@ def run_shadow_p7_round(
     else:
         state = {}
 
+    last_known_prices: Dict[str, float] = {
+        str(k).upper(): _safe_float(v)
+        for k, v in (state.get("last_known_prices") or {}).items()
+        if _safe_float(v) > 0
+    }
+    for k, info in (prices or {}).items():
+        px = _safe_float((info or {}).get("price"))
+        if px > 0:
+            last_known_prices[str(k).upper()] = px
+
     if not state.get("initialized"):
         norm_holdings = _normalize_holdings(real_holdings)
         norm_trades = _normalize_trades(real_trades)
-        init_eq = _portfolio_equity(norm_holdings, real_cash, real_pending_cash, prices)
+        init_eq = _portfolio_equity(
+            norm_holdings, real_cash, real_pending_cash, prices, last_known_prices=last_known_prices,
+        )
         state = {
             "version": 1,
             "initialized": True,
@@ -410,6 +502,7 @@ def run_shadow_p7_round(
             "shadow_pending_cash": round(max(0.0, _safe_float(real_pending_cash)), 4),
             "shadow_holdings": norm_holdings,
             "shadow_trades": norm_trades,
+            "last_known_prices": dict(last_known_prices),
             "active_weeks": [],
             "week_sessions": {},
             "completed_cycles": 0,
@@ -421,6 +514,8 @@ def run_shadow_p7_round(
             "evaluation_done": False,
             "popup_sent_at": "",
         }
+    else:
+        state["last_known_prices"] = dict(last_known_prices)
 
     iso_week = _iso_week_label(session)
     active_weeks = list(state.get("active_weeks") or [])
@@ -484,11 +579,58 @@ def run_shadow_p7_round(
                 )
                 if dec["verdict"] in {"BUY", "ACCUMULATE"}:
                     sym_u = str(sym).upper()
+                    shadow_held_units = sum(
+                        _safe_float(h.get("units"))
+                        for h in state["shadow_holdings"]
+                        if str(h.get("symbol") or "").upper() == sym_u
+                    )
+                    exp_ret = _safe_float((p7_factors.get(sym_u) or {}).get("expected_return_pct"))
                     gate_ok = True
                     if entry_gate_fn is not None:
                         gate_ok = bool(entry_gate_fn(sym_u))
+                    elif shadow_held_units > 0:
+                        gate_ok = True
+                    elif gate_contexts_by_symbol is not None and isinstance(gate_contexts_by_symbol.get(sym_u), dict):
+                        ctx = gate_contexts_by_symbol[sym_u]
+                        crs = ctx.get("conditional_return_stats")
+                        crs_obj = SimpleNamespace(**crs) if isinstance(crs, dict) else crs
+                        gate_res = evaluate_right_side_trend_gate(
+                            metrics=ctx.get("metrics") or {},
+                            regime_brief=str(ctx.get("regime_brief") or ""),
+                            optimizer_expected_return_pct=exp_ret,
+                            entry_exit_points=ctx.get("entry_exit_points"),
+                            conditional_return_stats=crs_obj,
+                            quant_view=str(ctx.get("quant_view") or ""),
+                            risk_view=str(ctx.get("risk_view") or ""),
+                            cio_memo=str(ctx.get("cio_memo") or ""),
+                            market="a",
+                            is_holding=False,
+                        )
+                        gate_ok = bool(gate_res.allow)
                     elif entry_gates_by_symbol is not None:
-                        gate_ok = bool((entry_gates_by_symbol.get(sym_u) or {}).get("allow", False))
+                        g = entry_gates_by_symbol.get(sym_u) or {}
+                        if g.get("mode") == "existing_position":
+                            gate_ok = False
+                            try:
+                                if effective_history_loader is not None:
+                                    df_hist = effective_history_loader(sym_u)
+                                else:
+                                    from utils.market_data_provider import get_history_data
+                                    df_hist = get_history_data(sym_u, "2y")
+                                hist_metrics = _metrics_from_history(df_hist, _safe_float(info.get("price")))
+                                if hist_metrics is not None:
+                                    gate_res = evaluate_right_side_trend_gate(
+                                        metrics=hist_metrics,
+                                        regime_brief="",
+                                        optimizer_expected_return_pct=exp_ret,
+                                        market="a",
+                                        is_holding=False,
+                                    )
+                                    gate_ok = bool(gate_res.allow)
+                            except Exception:
+                                gate_ok = False
+                        else:
+                            gate_ok = bool(g.get("allow", False))
                     if not gate_ok:
                         dec = {
                             **dec,
@@ -529,6 +671,17 @@ def run_shadow_p7_round(
             shadow_actionable = []
             log.warning("影子 P7 轮次计算跳过: %s: %s", type(exc).__name__, exc)
 
+    _, live_missing_pre = _portfolio_equity_with_status(
+        real_holdings, real_cash, real_pending_cash, prices, last_known_prices=last_known_prices,
+    )
+    _, shadow_missing_pre = _portfolio_equity_with_status(
+        state["shadow_holdings"], state["shadow_cash"], state["shadow_pending_cash"],
+        prices, last_known_prices=last_known_prices,
+    )
+    pre_missing_symbols = sorted(set(live_missing_pre) | set(shadow_missing_pre))
+    if pre_missing_symbols:
+        shadow_round_ok = False
+
     if shadow_round_ok:
         if iso_week not in active_weeks:
             active_weeks.append(iso_week)
@@ -544,21 +697,30 @@ def run_shadow_p7_round(
         active_weeks, week_sessions, moment, min_sessions=max(1, int(min_sessions_per_week)),
     )
 
-    if open_now and shadow_actionable:
+    if open_now and shadow_actionable and shadow_round_ok:
         _execute_shadow_fills(state, shadow_actionable, prices, session, moment)
 
-    live_eq = _portfolio_equity(real_holdings, real_cash, real_pending_cash, prices)
-    shadow_eq = _portfolio_equity(
-        state["shadow_holdings"], state["shadow_cash"], state["shadow_pending_cash"], prices,
+    live_eq, live_missing = _portfolio_equity_with_status(
+        real_holdings, real_cash, real_pending_cash, prices, last_known_prices=last_known_prices,
     )
+    shadow_eq, shadow_missing = _portfolio_equity_with_status(
+        state["shadow_holdings"], state["shadow_cash"], state["shadow_pending_cash"],
+        prices, last_known_prices=last_known_prices,
+    )
+    missing_price_symbols = sorted(set(live_missing) | set(shadow_missing))
+    nav_complete = bool(shadow_round_ok) and not missing_price_symbols
     init_eq = max(1e-6, _safe_float(state["initial_equity"], live_eq))
-    state["daily_nav"][session] = {
-        "live_equity": round(live_eq, 2),
-        "shadow_equity": round(shadow_eq, 2),
-        "live_return_pct": round((live_eq / init_eq - 1.0) * 100.0, 4),
-        "shadow_return_pct": round((shadow_eq / init_eq - 1.0) * 100.0, 4),
-        "updated_at": moment.isoformat(timespec="seconds"),
-    }
+    existing_nav = state["daily_nav"].get(session)
+    if not (isinstance(existing_nav, dict) and not existing_nav.get("incomplete") and not nav_complete):
+        state["daily_nav"][session] = {
+            "live_equity": round(live_eq, 2),
+            "shadow_equity": round(shadow_eq, 2),
+            "live_return_pct": round((live_eq / init_eq - 1.0) * 100.0, 4),
+            "shadow_return_pct": round((shadow_eq / init_eq - 1.0) * 100.0, 4),
+            "incomplete": not nav_complete,
+            "missing_price_symbols": missing_price_symbols,
+            "updated_at": moment.isoformat(timespec="seconds"),
+        }
 
     init_cursor = int(state.get("initial_trade_cursor", 0))
     state["live_trade_count_since_start"] = sum(
@@ -583,7 +745,7 @@ def run_shadow_p7_round(
             state["operation_diffs"] = diffs[-200:]
 
     evaluation = state.get("evaluation")
-    if state["completed_cycles"] >= target_cycles and not state.get("evaluation_done"):
+    if state["completed_cycles"] >= target_cycles and not state.get("evaluation_done") and nav_complete:
         evaluation = evaluate_4week_comparison(
             state, report_md_path=report_md_path, report_json_path=report_json_path,
         )
