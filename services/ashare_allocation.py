@@ -262,6 +262,8 @@ def prepare_account_plan(
         risk_error = ""
         if (not factors or not any(not f.get("low_confidence", True) for f in factors.values())
                 or any(factors[s].get("low_confidence", True) for s in selected)):
+            if not selected and factors and all(f.get("reason") == "insufficient_history" for f in factors.values()):
+                raise ValueError("factor_unavailable_for_portfolio")
             if not trusted:
                 raise ValueError("factor_unavailable_for_portfolio")
             risk_error = "factor_unavailable_for_portfolio"
