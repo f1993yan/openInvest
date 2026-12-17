@@ -125,7 +125,7 @@ backend.run_committee_direct -> 从计划和账本读取剩余股数
 
 监控在逐只分析前、慢分析返回后和最终提醒前检查报价时效；默认有效期 180 秒（`INVEST_INTRADAY_QUOTE_MAX_AGE_SECONDS`）。提醒筛选仍检查报价、现金、T+1 和涨跌停，刷新价格不会重建周目标。
 
-**复核范围**：`jobs.market_monitor_runtime._recheck_portfolio_result()` 只对 P7 重新读取账本余量并比较计划版本。路线 B 会跳过这一步；若在分析过程中录入了成交，不能仅凭刷新后的报价认定提醒股数已同步，应以最新账本及未完成订单为准。
+**复核范围**：`jobs.market_monitor_runtime._recheck_portfolio_result()` 对所有 `ACTIVE_MODEL_KEYS`（P7 与路线 B）均重新读取账本余量并比较计划版本与当前生效模型，同时结合最新报价重算并刷新提醒数量。
 
 ## 本地状态与接口
 

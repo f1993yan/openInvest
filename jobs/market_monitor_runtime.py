@@ -698,6 +698,27 @@ def run_monitor_round():
                 log.warning("真实账户决策记录失败 %s: %s", sym, type(exc).__name__)
 
     # 3. 组合级提醒优化：现金预算 + 交易约束 + LLM/点位质量
+    if ledger is not None:
+        try:
+            fresh_summary = ledger.account_summary("real")
+            if isinstance(fresh_summary, dict) and fresh_summary.get("cash_cny") is not None:
+                cash = float(fresh_summary.get("cash_cny", cash))
+                t2_pending_cash = float(fresh_summary.get("t2_pending_cash_cny", t2_pending_cash) or 0)
+            fresh_holdings = ledger.list_holdings("real")
+            if isinstance(fresh_holdings, list):
+                fresh_units = {
+                    str(h.get("symbol") or "").upper(): _safe_num(h.get("units"))
+                    for h in fresh_holdings
+                    if isinstance(h, dict) and h.get("symbol")
+                }
+                all_stocks = [
+                    {**s, "units": fresh_units.get(str(s.get("symbol") or "").upper(), 0.0)}
+                    if str(s.get("market") or "a").lower() == "a"
+                    else s
+                    for s in all_stocks
+                ]
+        except Exception as exc:
+            log.warning("组合筛选前刷新账本余额跳过: %s", type(exc).__name__)
     trading_mode = normalize_trading_mode(config.get("trading_mode", DEFAULT_TRADING_MODE))
     action_email_enabled = _config_bool(config.get("monitor_action_email_enabled"), True)
     same_day_buys = _same_day_bought_units_by_symbol(
@@ -789,6 +810,11 @@ def run_monitor_round():
             real_summary_now = ledger.account_summary("real")
             real_holdings_now = ledger.list_holdings("real")
             real_trades_now = ledger.list_trades("real", limit=100000)
+            entry_gates_ = {
+                str(r["symbol"]).upper(): r.get("right_side_trend_gate")
+                for r in results
+                if r and r.get("success") and r.get("right_side_trend_gate")
+            }
             shadow_status = run_shadow_p7_round(
                 config=config,
                 prices=prices,
@@ -802,6 +828,7 @@ def run_monitor_round():
                 now=round_dt,
                 notify_fn=send_windows_toast,
                 prefetched_histories=round_histories or None,
+                entry_gates_by_symbol=entry_gates_,
             )
             if shadow_status.get("enabled"):
                 log.info(

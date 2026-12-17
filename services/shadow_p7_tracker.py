@@ -370,6 +370,8 @@ def run_shadow_p7_round(
     notify_fn: Optional[Callable[[str, str], None]] = None,
     min_sessions_per_week: int = MIN_SESSIONS_PER_FULL_WEEK,
     prefetched_histories: Optional[Dict[str, Any]] = None,
+    entry_gates_by_symbol: Optional[Dict[str, Dict[str, Any]]] = None,
+    entry_gate_fn: Optional[Callable[[str], bool]] = None,
 ) -> Dict[str, Any]:
     """Advance the isolated P7 shadow portfolio by one monitor round and check 4-week milestone."""
     if not shadow_model_key(config):
@@ -415,16 +417,13 @@ def run_shadow_p7_round(
             "operation_diffs": [],
             "live_trade_count_since_start": 0,
             "live_plan_errors": 0,
+            "shadow_plan_errors": 0,
             "evaluation_done": False,
             "popup_sent_at": "",
         }
 
     iso_week = _iso_week_label(session)
     active_weeks = list(state.get("active_weeks") or [])
-    if iso_week not in active_weeks:
-        active_weeks.append(iso_week)
-    state["active_weeks"] = active_weeks
-
     week_sessions = {k: list(v) for k, v in (state.get("week_sessions") or {}).items()}
     if not week_sessions and state.get("daily_nav"):
         for d_str in sorted(state["daily_nav"]):
@@ -432,14 +431,6 @@ def run_shadow_p7_round(
             week_sessions.setdefault(wk, [])
             if d_str not in week_sessions[wk]:
                 week_sessions[wk].append(d_str)
-    cur_sessions = week_sessions.setdefault(iso_week, [])
-    if session not in cur_sessions:
-        cur_sessions.append(session)
-        cur_sessions.sort()
-    state["week_sessions"] = week_sessions
-    state["completed_cycles"] = _count_completed_cycles(
-        active_weeks, week_sessions, moment, min_sessions=max(1, int(min_sessions_per_week)),
-    )
 
     if prefetched_histories is not None:
         p7_factors = build_behavioral_factor_context(
@@ -496,6 +487,21 @@ def run_shadow_p7_round(
                     now=moment,
                     require_market_open=open_now,
                 )
+                if dec["verdict"] in {"BUY", "ACCUMULATE"}:
+                    sym_u = str(sym).upper()
+                    gate_ok = True
+                    if entry_gate_fn is not None:
+                        gate_ok = bool(entry_gate_fn(sym_u))
+                    elif entry_gates_by_symbol is not None and sym_u in entry_gates_by_symbol:
+                        gate_ok = bool((entry_gates_by_symbol[sym_u] or {}).get("allow", False))
+                    if not gate_ok:
+                        dec = {
+                            **dec,
+                            "verdict": "HOLD",
+                            "units": 0,
+                            "alloc_cny": 0,
+                            "reason": "right_side_gate_blocked",
+                        }
                 results.append({
                     "symbol": sym,
                     "market": "a",
@@ -523,6 +529,22 @@ def run_shadow_p7_round(
             )
         except Exception as exc:
             log.warning("影子 P7 轮次计算跳过: %s: %s", type(exc).__name__, exc)
+
+    shadow_valid = shadow_plan is not None and not shadow_plan.get("exit_only")
+    if shadow_valid:
+        if iso_week not in active_weeks:
+            active_weeks.append(iso_week)
+        cur_sessions = week_sessions.setdefault(iso_week, [])
+        if session not in cur_sessions:
+            cur_sessions.append(session)
+            cur_sessions.sort()
+    else:
+        state["shadow_plan_errors"] = int(state.get("shadow_plan_errors", 0)) + 1
+    state["active_weeks"] = active_weeks
+    state["week_sessions"] = week_sessions
+    state["completed_cycles"] = _count_completed_cycles(
+        active_weeks, week_sessions, moment, min_sessions=max(1, int(min_sessions_per_week)),
+    )
 
     if open_now and shadow_actionable:
         _execute_shadow_fills(state, shadow_actionable, prices, session, moment)
