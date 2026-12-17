@@ -489,7 +489,7 @@ def _execute_user_trade_from_row(row: Dict[str, Any], lots: float) -> Dict[str, 
     with AccountLedger() as ledger, ExitStack() as locks:
         config = load_config()
         ledger.ensure_initialized(config)
-        from core.transaction_cost_portfolio import MODEL_KEY
+        from core.transaction_cost_portfolio import ACTIVE_MODEL_KEYS
         from services.ashare_allocation import enabled, preview_active_decision
 
         if enabled(config) and str(row.get("market") or "a").lower() == "a":
@@ -500,7 +500,7 @@ def _execute_user_trade_from_row(row: Dict[str, Any], lots: float) -> Dict[str, 
             fresh = preview_active_decision(symbol, account="real", price_info=price_info,
                                             ledger=ledger, require_market_open=False)
             fresh_direction = "BUY" if fresh.get("verdict") in {"BUY", "ACCUMULATE"} else "SELL"
-            if (audit.get("model") != MODEL_KEY or audit.get("account") != "real"
+            if (audit.get("model") not in ACTIVE_MODEL_KEYS or audit.get("model") != fresh.get("model") or audit.get("account") != "real"
                     or audit.get("plan_revision") != fresh.get("plan_revision")
                     or direction != fresh_direction or units > _safe_num(fresh.get("units"))):
                 raise ValueError("推荐计划或可执行数量已变化，请刷新后再确认；已成交也可通过手动记账录入")

@@ -280,6 +280,7 @@ def build_behavioral_factor_context(
     state_path: Optional[Path] = None,
     now: Optional[datetime] = None,
     model_key: Optional[str] = None,
+    histories_cache: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Dict[str, Any]]:
     """Build a shared cross-section using the currently active target state."""
     symbols = sorted({
@@ -304,16 +305,26 @@ def build_behavioral_factor_context(
         effective_model = LEGACY_MODEL_KEY
 
     histories: Dict[str, Any] = {}
-    with ThreadPoolExecutor(max_workers=min(8, len(symbols))) as pool:
-        futures = {pool.submit(get_history_data, symbol, "2y"): symbol for symbol in symbols}
-        for future in as_completed(futures):
-            symbol = futures[future]
-            try:
-                frame = future.result()
-                if frame is not None and not frame.empty:
-                    histories[symbol] = frame
-            except Exception as exc:
-                log.warning(f"A股行为因子历史数据缺失 {symbol}: {exc}")
+    missing_symbols: List[str] = []
+    for symbol in symbols:
+        cached = histories_cache.get(symbol) if histories_cache is not None else None
+        if cached is not None and not getattr(cached, "empty", True):
+            histories[symbol] = cached
+        else:
+            missing_symbols.append(symbol)
+    if missing_symbols:
+        with ThreadPoolExecutor(max_workers=min(8, len(missing_symbols))) as pool:
+            futures = {pool.submit(get_history_data, symbol, "2y"): symbol for symbol in missing_symbols}
+            for future in as_completed(futures):
+                symbol = futures[future]
+                try:
+                    frame = future.result()
+                    if frame is not None and not frame.empty:
+                        histories[symbol] = frame
+                        if histories_cache is not None:
+                            histories_cache[symbol] = frame
+                except Exception as exc:
+                    log.warning(f"A股行为因子历史数据缺失 {symbol}: {exc}")
     if effective_model == LEGACY_MODEL_KEY:
         assessments = assess_behavioral_universe(histories)
     else:

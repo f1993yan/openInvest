@@ -166,10 +166,10 @@ def _behavioral_factor_badge(row: Dict[str, Any]) -> str:
 
 
 def _allocation_target_weight(row: Dict[str, Any]) -> float:
-    from core.transaction_cost_portfolio import MODEL_KEY
+    from core.transaction_cost_portfolio import ACTIVE_MODEL_KEYS
 
     plan = row.get("portfolio_optimizer") or (row.get("operation") or {}).get("portfolio_optimizer") or {}
-    if plan.get("model") == MODEL_KEY and "target_weight_pct" in plan:
+    if plan.get("model") in ACTIVE_MODEL_KEYS and "target_weight_pct" in plan:
         return _safe_num(plan.get("target_weight_pct"))
     return _safe_num((row.get("behavioral_factor") or {}).get("target_weight_pct"))
 

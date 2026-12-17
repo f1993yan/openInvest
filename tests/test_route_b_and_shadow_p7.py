@@ -367,3 +367,167 @@ def test_shadow_p7_4week_tracker_triggers_popup_only_when_below_expectation(monk
     ev_good = json.loads(json_good.read_text(encoding="utf-8"))
     assert ev_good["below_expectation"] is False
     assert ev_good["live_return_pct"] > ev_good["shadow_return_pct"]
+
+
+def test_route_b_recheck_guard_ledger_text_and_prefetched_cache(monkeypatch, tmp_path):
+    from datetime import timezone
+    from db.account_ledger import AccountLedger
+    from jobs.market_monitor_guards import apply_repeated_trade_guard
+    from jobs.market_monitor_runtime import _recheck_portfolio_result
+    from scripts.monitor_window_text import _allocation_target_weight
+
+    # 1. _recheck_portfolio_result revalidates Route B rather than skipping
+    histories = _universe_histories(4, periods=300)
+    now = datetime(2026, 11, 27, 10, 0, tzinfo=TZ)
+    factors = {
+        s: {"selected": True, "expected_return_pct": 4.0, "target_weight_pct": 23.75, "target_revision": "2026-11-23", "low_confidence": False}
+        for s in ["600000", "600001", "600002", "600003"]
+    }
+    prices = {s: {"price": 12.0, "fetched_at": now.astimezone(timezone.utc).isoformat()} for s in factors}
+    state_file = tmp_path / "alloc_state.json"
+    plan = prepare_account_plan(
+        account="real",
+        holdings=[],
+        trades=[],
+        cash=100_000.0,
+        pending_cash=0.0,
+        prices=prices,
+        factors=factors,
+        state_path=state_file,
+        now=now,
+        history_loader=lambda s: histories[s],
+        model_key=ROUTE_B_MODEL_KEY,
+    )
+    import services.ashare_allocation as alloc_svc
+    orig_preview = alloc_svc.preview_active_decision
+    monkeypatch.setattr(
+        alloc_svc,
+        "preview_active_decision",
+        lambda sym, **kw: orig_preview(sym, **{**kw, "state_path": state_file, "now": now}),
+    )
+    ledger_stub = type("L", (), {
+        "list_holdings": lambda self, a: [],
+        "list_trades": lambda self, a, limit=100000: [],
+        "account_summary": lambda self, a: {"cash_cny": 100_000.0},
+    })()
+    stale_price = {"price": 12.0, "is_stale": True}
+    res = {
+        "symbol": "600000",
+        "name": "600000",
+        "success": True,
+        "verdict": "BUY",
+        "suggested_alloc_cny": 24000.0,
+        "right_side_trend_gate": {"allow": True},
+        "portfolio_optimizer": {
+            "model": ROUTE_B_MODEL_KEY,
+            "plan_revision": plan["revision"],
+            "units": 2000,
+            "reason": "iv_ntz_rebalance",
+        },
+        "cio_memo": "[PORTFOLIO_OPTIMIZER]\n{}\n\n[DECISION_SYNTHESIS]\nold",
+    }
+    _recheck_portfolio_result(res, price_info=stale_price, ledger=ledger_stub, is_holding=False, account="real")
+    assert res["verdict"] == "HOLD"
+    assert res["portfolio_optimizer"]["reason"] == "stale_quote"
+
+    # 2. apply_repeated_trade_guard exempts Route B persisted weekly plan orders
+    guard_res = {
+        "symbol": "600000",
+        "verdict": "BUY",
+        "suggested_alloc_cny": 12000.0,
+        "portfolio_optimizer": {"model": ROUTE_B_MODEL_KEY, "units": 1000},
+    }
+    assert apply_repeated_trade_guard(
+        guard_res, stock={"symbol": "600000"}, current_price=12.0, ledger=ledger_stub, entry_exit_state={}, account="real",
+    ) is guard_res
+
+    # 3. _allocation_target_weight reads Route B optimizer target_weight_pct
+    assert _allocation_target_weight({
+        "portfolio_optimizer": {"model": ROUTE_B_MODEL_KEY, "target_weight_pct": 27.3},
+        "behavioral_factor": {"target_weight_pct": 10.0},
+    }) == pytest.approx(27.3)
+
+    # 4. AccountLedger.apply_committee_result recognizes Route B and enforces STAR 200-share add rule
+    db_file = tmp_path / "ledger.sqlite"
+    with AccountLedger(db_file) as db_ledger:
+        db_ledger.ensure_initialized({
+            "total_assets": 100_000.0,
+            "cash": 100_000.0,
+            "holdings": [{"symbol": "688166", "name": "STAR", "market": "a", "units": 300.0, "cost": 10.0}],
+            "watchlist": [],
+        })
+        star_plan_state = tmp_path / "star_committee_state.json"
+        monkeypatch.setattr(alloc_svc, "STATE_PATH", star_plan_state)
+        star_factors = {
+            "688166": {"selected": True, "expected_return_pct": 5.0, "target_weight_pct": 35.0, "target_revision": "2026-11-23", "low_confidence": False},
+        }
+        star_plan = prepare_account_plan(
+            account="committee",
+            holdings=[{"symbol": "688166", "market": "a", "units": 300.0}],
+            trades=[],
+            cash=100_000.0,
+            pending_cash=0.0,
+            prices={"688166": {"price": 10.0}},
+            factors=star_factors,
+            state_path=star_plan_state,
+            now=now,
+            history_loader=lambda s: histories["600000"],
+            model_key=ROUTE_B_MODEL_KEY,
+        )
+        fresh_dec = {
+            "model": ROUTE_B_MODEL_KEY,
+            "account": "committee",
+            "plan_revision": star_plan["revision"],
+            "units": 100.0,
+            "cash_reserve": 0.05,
+            "equity_at_creation": 103_000.0,
+        }
+        trade_blocked = db_ledger.apply_committee_result({
+            "symbol": "688166",
+            "success": True,
+            "verdict": "ACCUMULATE",
+            "suggested_alloc_cny": 1000.0,
+            "price_info": {"price": 10.0, "fetched_at": now.astimezone(timezone.utc).isoformat()},
+            "portfolio_optimizer": fresh_dec,
+        }, price=10.0, trade_date="2026-11-27")
+        assert trade_blocked is None  # illegal 100-share STAR add blocked
+        direct_blocked = db_ledger._apply_committee_result({
+            "symbol": "688166",
+            "success": True,
+            "verdict": "ACCUMULATE",
+            "suggested_alloc_cny": 1000.0,
+            "portfolio_optimizer": fresh_dec,
+        }, price=10.0, trade_date="2026-11-27")
+        assert direct_blocked is None
+
+    # 5. run_shadow_p7_round reuses prefetched_histories with 0 duplicate get_history_data calls
+    fetch_calls = []
+
+    def _boom_fetch(sym, period, **kw):
+        fetch_calls.append(sym)
+        return histories_340[sym]
+
+    monkeypatch.setattr("utils.market_data_provider.get_history_data", _boom_fetch)
+    histories_340 = _universe_histories(4, periods=340)
+    stocks = [{"symbol": s, "name": s, "market": "a"} for s in ["600000", "600001", "600002", "600003"]]
+    prefetched = {s: histories_340[s] for s in ["600000", "600001", "600002", "600003"]}
+    st = run_shadow_p7_round(
+        config={"ashare_shadow_model": MODEL_KEY, "ashare_shadow_cycles": 4, "trading_mode": "active_profit"},
+        prices={s: {"price": 12.0} for s in prefetched},
+        all_stocks=stocks,
+        real_holdings=[],
+        real_cash=100_000.0,
+        real_pending_cash=0.0,
+        real_trades=[],
+        real_actionable=[],
+        real_plan={"status": "optimal", "exit_only": False},
+        now=now,
+        tracker_path=tmp_path / "pf_tracker.json",
+        alloc_state_path=tmp_path / "pf_alloc.json",
+        factor_state_path=tmp_path / "pf_factor.json",
+        report_md_path=tmp_path / "pf.md",
+        report_json_path=tmp_path / "pf.json",
+        prefetched_histories=prefetched,
+    )
+    assert st["enabled"] is True
+    assert fetch_calls == []
