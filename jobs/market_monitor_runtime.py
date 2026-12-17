@@ -843,14 +843,31 @@ def run_monitor_round():
             log.warning(f"双账户收盘/PnL快照失败: {e}")
 
     # 4.5 隔离 P7 4周影子运行与自动复核对比（绝不改动实盘账户）
-    if use_portfolio and ledger is not None and shadow_model_key(config) and not (
-        real_plan is None and "real" not in portfolio_errors
+    if (
+        use_portfolio
+        and ledger is not None
+        and shadow_model_key(config)
+        and primary_model != shadow_model_key(config)
+        and not (real_plan is None and "real" not in portfolio_errors)
     ):
         try:
-            from services.shadow_p7_tracker import run_shadow_p7_round
+            from services.shadow_p7_tracker import load_shadow_holding_symbols, run_shadow_p7_round
             real_summary_now = ledger.account_summary("real")
             real_holdings_now = ledger.list_holdings("real")
             real_trades_now = ledger.list_trades("real", limit=100000)
+            shadow_prices = dict(prices)
+            shadow_held_syms = load_shadow_holding_symbols()
+            missing_shadow_syms = [
+                s for s in shadow_held_syms
+                if s not in shadow_prices or _safe_num((shadow_prices.get(s) or {}).get("price")) <= 0
+            ]
+            if missing_shadow_syms:
+                try:
+                    fetched_shadow = fetch_sina_prices(missing_shadow_syms)
+                    if isinstance(fetched_shadow, dict):
+                        shadow_prices.update(fetched_shadow)
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("补充影子P7独有持仓报价失败 %s: %s", missing_shadow_syms, type(exc).__name__)
             entry_gates_ = {
                 str(r["symbol"]).upper(): r.get("right_side_trend_gate")
                 for r in results
@@ -863,7 +880,7 @@ def run_monitor_round():
             }
             shadow_status = run_shadow_p7_round(
                 config=config,
-                prices=prices,
+                prices=shadow_prices,
                 all_stocks=all_stocks,
                 real_holdings=real_holdings_now,
                 real_cash=float(real_summary_now.get("cash_cny", cash) or 0.0),

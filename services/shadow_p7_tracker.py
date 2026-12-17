@@ -29,13 +29,13 @@ from zoneinfo import ZoneInfo
 from core.ashare_behavioral_factor import LEGACY_MODEL_KEY
 from core.right_side_trend_gate import evaluate_right_side_trend_gate
 from core.transaction_cost_portfolio import (
-    MODEL_KEY, PARAMETERS, enforce_ashare_order_qty,
+    MODEL_KEY, PARAMETERS, ROUTE_B_MODEL_KEY, enforce_ashare_order_qty,
 )
 from jobs.market_monitor_alerts import select_portfolio_plan_alerts
 from jobs.market_monitor_quotes import build_behavioral_factor_context
 from jobs.trading_mode import DEFAULT_TRADING_MODE, normalize_trading_mode
 from services.ashare_allocation import (
-    _clock, _local, is_ashare, plan_decision, prepare_account_plan, shadow_model_key,
+    _clock, _local, active_model_key, is_ashare, plan_decision, prepare_account_plan, shadow_model_key,
 )
 from utils.market_data_provider import quote_is_stale
 from utils.safe_persistence import atomic_write_json
@@ -63,6 +63,29 @@ def _safe_float(value: Any, default: float = 0.0) -> float:
 def _iso_week_label(session_date: str) -> str:
     iso = datetime.fromisoformat(session_date).isocalendar()
     return f"{iso.year}-W{iso.week:02d}"
+
+
+def _valuation_session(moment: datetime) -> str:
+    import exchange_calendars as xcal
+    calendar = xcal.get_calendar("XSHG")
+    s = calendar.date_to_session(moment.date().isoformat(), direction="previous")
+    return str(s.date())
+
+
+def load_shadow_holding_symbols(tracker_path: Path = SHADOW_P7_TRACKER_PATH) -> List[str]:
+    if os.getenv("PYTEST_CURRENT_TEST") and tracker_path == SHADOW_P7_TRACKER_PATH:
+        tracker_path = Path(tempfile.gettempdir()) / "openinvest_pytest_shadow_p7" / tracker_path.name
+    if not tracker_path.exists():
+        return []
+    try:
+        state = json.loads(tracker_path.read_text(encoding="utf-8"))
+        return sorted({
+            str(h.get("symbol") or "").upper()
+            for h in (state.get("shadow_holdings") or [])
+            if isinstance(h, dict) and h.get("symbol") and _safe_float(h.get("units")) > 0
+        })
+    except Exception:
+        return []
 
 
 def _count_completed_cycles(
@@ -468,8 +491,17 @@ def run_shadow_p7_round(
     gate_contexts_by_symbol: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """Advance the isolated P7 shadow portfolio by one monitor round and check 4-week milestone."""
-    if not shadow_model_key(config):
+    cur_shadow = shadow_model_key(config)
+    cur_primary = active_model_key(config)
+    if not cur_shadow:
         return {"enabled": False}
+    if cur_primary == cur_shadow:
+        return {
+            "enabled": False,
+            "paused_reason": "primary_matches_shadow",
+            "current_primary_model": cur_primary,
+            "shadow_model": cur_shadow,
+        }
     if os.getenv("PYTEST_CURRENT_TEST") and tracker_path == SHADOW_P7_TRACKER_PATH:
         tmp_dir = Path(tempfile.gettempdir()) / "openinvest_pytest_shadow_p7"
         tracker_path = tmp_dir / tracker_path.name
@@ -479,7 +511,8 @@ def run_shadow_p7_round(
         report_json_path = tmp_dir / report_json_path.name
 
     moment = _local(now)
-    _, session, open_now = _clock(moment)
+    _, _, open_now = _clock(moment)
+    session = _valuation_session(moment)
     target_cycles = max(1, int(config.get("ashare_shadow_cycles", 4) or 4))
     trading_mode = normalize_trading_mode(config.get("trading_mode", DEFAULT_TRADING_MODE))
 
@@ -487,6 +520,26 @@ def run_shadow_p7_round(
         state = json.loads(tracker_path.read_text(encoding="utf-8"))
     else:
         state = {}
+
+    if state.get("initialized"):
+        expected_primary = state.get("primary_model") or ROUTE_B_MODEL_KEY
+        expected_shadow = state.get("shadow_model") or MODEL_KEY
+        if cur_primary != expected_primary or cur_shadow != expected_shadow:
+            log.warning(
+                "影子 P7 模型绑定变化，暂停本次对照: primary %s->%s, shadow %s->%s",
+                expected_primary, cur_primary, expected_shadow, cur_shadow,
+            )
+            return {
+                "enabled": False,
+                "paused_reason": "model_binding_changed",
+                "expected_primary_model": expected_primary,
+                "current_primary_model": cur_primary,
+                "expected_shadow_model": expected_shadow,
+                "current_shadow_model": cur_shadow,
+                "completed_cycles": int(state.get("completed_cycles", 0)),
+                "target_cycles": target_cycles,
+                "evaluation_done": bool(state.get("evaluation_done")),
+            }
 
     last_known_prices: Dict[str, float] = {
         str(k).upper(): _safe_float(v)
@@ -521,7 +574,8 @@ def run_shadow_p7_round(
         state = {
             "version": 1,
             "initialized": True,
-            "shadow_model": MODEL_KEY,
+            "primary_model": cur_primary,
+            "shadow_model": cur_shadow,
             "start_date": session,
             "target_cycles": target_cycles,
             "initial_equity": round(init_eq, 4),
@@ -544,6 +598,12 @@ def run_shadow_p7_round(
         }
     else:
         state["last_known_prices"] = dict(last_known_prices)
+        cur_shadow_pending = max(0.0, _safe_float(state.get("shadow_pending_cash")))
+        cur_real_pending = max(0.0, _safe_float(real_pending_cash))
+        if cur_shadow_pending > 0 and cur_real_pending < cur_shadow_pending:
+            settled = cur_shadow_pending - cur_real_pending
+            state["shadow_pending_cash"] = round(cur_real_pending, 4)
+            state["shadow_cash"] = round(_safe_float(state.get("shadow_cash")) + settled, 4)
 
     iso_week = _iso_week_label(session)
     active_weeks = list(state.get("active_weeks") or [])
@@ -574,6 +634,7 @@ def run_shadow_p7_round(
     shadow_actionable: List[Dict[str, Any]] = []
     shadow_plan: Optional[Dict[str, Any]] = None
     shadow_round_ok = False
+    missing_order_symbols: List[str] = []
     if p7_factors:
         try:
             shadow_plan = prepare_account_plan(
@@ -591,9 +652,13 @@ def run_shadow_p7_round(
                 model_key=MODEL_KEY,
             )
             results = []
-            for sym in shadow_plan.get("orders", {}):
-                info = prices.get(sym)
-                if not info or _safe_float(info.get("price")) <= 0:
+            for sym, order in (shadow_plan.get("orders") or {}).items():
+                sym_u = str(sym).upper()
+                info = prices.get(sym) or prices.get(sym_u)
+                rem_units = _safe_float((order or {}).get("remaining_units"))
+                if _fresh_price(info, moment=moment) <= 0:
+                    if abs(rem_units) > 0:
+                        missing_order_symbols.append(sym_u)
                     continue
                 dec = plan_decision(
                     shadow_plan,
@@ -707,18 +772,18 @@ def run_shadow_p7_round(
         state["shadow_holdings"], state["shadow_cash"], state["shadow_pending_cash"],
         prices, last_known_prices=last_known_prices, now=moment,
     )
-    pre_missing_symbols = sorted(set(live_missing_pre) | set(shadow_missing_pre))
+    pre_missing_symbols = sorted(set(live_missing_pre) | set(shadow_missing_pre) | set(missing_order_symbols))
     if pre_missing_symbols:
         shadow_round_ok = False
 
-    if shadow_round_ok:
+    if shadow_round_ok and open_now:
         if iso_week not in active_weeks:
             active_weeks.append(iso_week)
         cur_sessions = week_sessions.setdefault(iso_week, [])
         if session not in cur_sessions:
             cur_sessions.append(session)
             cur_sessions.sort()
-    else:
+    elif not shadow_round_ok and open_now:
         state["shadow_plan_errors"] = int(state.get("shadow_plan_errors", 0)) + 1
     state["active_weeks"] = active_weeks
     state["week_sessions"] = week_sessions
@@ -746,7 +811,7 @@ def run_shadow_p7_round(
         state["shadow_holdings"], state["shadow_cash"], state["shadow_pending_cash"],
         prices, last_known_prices=last_known_prices, now=moment,
     )
-    missing_price_symbols = sorted(set(live_missing) | set(shadow_missing))
+    missing_price_symbols = sorted(set(live_missing) | set(shadow_missing) | set(missing_order_symbols))
     nav_complete = bool(shadow_round_ok) and not missing_price_symbols
     init_eq = max(1e-6, _safe_float(state["initial_equity"], live_eq))
     existing_nav = state["daily_nav"].get(session)
@@ -784,7 +849,7 @@ def run_shadow_p7_round(
             state["operation_diffs"] = diffs[-200:]
 
     evaluation = state.get("evaluation")
-    if state["completed_cycles"] >= target_cycles and not state.get("evaluation_done") and nav_complete:
+    if open_now and state["completed_cycles"] >= target_cycles and not state.get("evaluation_done") and nav_complete:
         evaluation = evaluate_4week_comparison(
             state, report_md_path=report_md_path, report_json_path=report_json_path,
         )
