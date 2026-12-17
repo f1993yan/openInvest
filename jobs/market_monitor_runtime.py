@@ -75,17 +75,18 @@ def _refresh_stale_prices(prices: Dict, symbols: List[str]) -> None:
 def _recheck_portfolio_result(result: Dict, *, price_info: Dict, ledger: Any,
                             is_holding: bool, account: str = "real") -> None:
     """Revalidate frozen orders after slow analysis, keeping entry permissions."""
-    from core.transaction_cost_portfolio import MODEL_KEY, portfolio_decision_as_optimizer
+    from core.transaction_cost_portfolio import ACTIVE_MODEL_KEYS, portfolio_decision_as_optimizer
     from core.decision_synthesis import synthesize_decision
     from services.ashare_allocation import preview_active_decision
 
     audit = result.get("portfolio_optimizer") or {}
-    if (audit.get("model") != MODEL_KEY or not result.get("success")
+    if (audit.get("model") not in ACTIVE_MODEL_KEYS or not result.get("success")
             or result.get("execution_blocked") or ledger is None
             or audit.get("reason") == "portfolio_plan_unavailable"):
         return
     decision = preview_active_decision(result["symbol"], account=account,
-                                       price_info=price_info, ledger=ledger)
+                                       price_info=price_info, ledger=ledger,
+                                       model_key=audit.get("model"))
     if audit.get("plan_revision") != decision.get("plan_revision"):
         decision = {**decision, "verdict": "WAIT", "units": 0, "alloc_cny": 0,
                     "reason": "portfolio_plan_unavailable"}
@@ -416,8 +417,12 @@ def run_monitor_round():
     all_stocks = holdings + watchlist
     all_symbols = [s["symbol"] for s in all_stocks]
     entry_exit_state_before_round = load_entry_exit_alert_state()
+    round_histories: Dict[str, Any] = {}
     try:
-        behavioral_factors = build_behavioral_factor_context(all_stocks)
+        try:
+            behavioral_factors = build_behavioral_factor_context(all_stocks, histories_cache=round_histories)
+        except TypeError:
+            behavioral_factors = build_behavioral_factor_context(all_stocks)
         log.info(f"A股行为因子横截面已更新: {len(behavioral_factors)} 只")
     except Exception as e:
         behavioral_factors = {}
@@ -796,6 +801,7 @@ def run_monitor_round():
                 real_plan=real_plan,
                 now=round_dt,
                 notify_fn=send_windows_toast,
+                prefetched_histories=round_histories or None,
             )
             if shadow_status.get("enabled"):
                 log.info(

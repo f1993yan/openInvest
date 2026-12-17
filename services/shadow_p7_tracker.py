@@ -369,6 +369,7 @@ def run_shadow_p7_round(
     history_loader: Optional[Callable[[str], Any]] = None,
     notify_fn: Optional[Callable[[str, str], None]] = None,
     min_sessions_per_week: int = MIN_SESSIONS_PER_FULL_WEEK,
+    prefetched_histories: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Advance the isolated P7 shadow portfolio by one monitor round and check 4-week milestone."""
     if not shadow_model_key(config):
@@ -440,9 +441,28 @@ def run_shadow_p7_round(
         active_weeks, week_sessions, moment, min_sessions=max(1, int(min_sessions_per_week)),
     )
 
-    p7_factors = build_behavioral_factor_context(
-        all_stocks, state_path=factor_state_path, now=moment, model_key=LEGACY_MODEL_KEY,
-    )
+    if prefetched_histories is not None:
+        p7_factors = build_behavioral_factor_context(
+            all_stocks,
+            state_path=factor_state_path,
+            now=moment,
+            model_key=LEGACY_MODEL_KEY,
+            histories_cache=prefetched_histories,
+        )
+    else:
+        p7_factors = build_behavioral_factor_context(
+            all_stocks, state_path=factor_state_path, now=moment, model_key=LEGACY_MODEL_KEY,
+        )
+    effective_history_loader = history_loader
+    if effective_history_loader is None and prefetched_histories:
+        def _cached_loader(sym: str) -> Any:
+            key = str(sym).strip().upper()
+            cached = prefetched_histories.get(key)
+            if cached is not None and not getattr(cached, "empty", True):
+                return cached
+            from utils.market_data_provider import get_history_data
+            return get_history_data(key, "2y")
+        effective_history_loader = _cached_loader
     shadow_actionable: List[Dict[str, Any]] = []
     shadow_plan: Optional[Dict[str, Any]] = None
     if p7_factors:
@@ -458,7 +478,7 @@ def run_shadow_p7_round(
                 trading_mode=trading_mode,
                 state_path=alloc_state_path,
                 now=moment,
-                history_loader=history_loader,
+                history_loader=effective_history_loader,
                 model_key=MODEL_KEY,
             )
             results = []
