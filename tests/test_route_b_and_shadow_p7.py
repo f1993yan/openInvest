@@ -1683,4 +1683,200 @@ def test_shadow_p7_pending_buy_missing_quote_pending_cash_settlement_and_model_s
     assert st_paused["paused_reason"] == "primary_matches_shadow"
     saved_after = json.loads(settle_tracker.read_text(encoding="utf-8"))
     assert "2026-11-06" not in saved_after["daily_nav"]
+    assert saved_after["invalidated_reason"] == "model_binding_changed"
+
+
+def test_reconcile_plan_detects_manual_edit_in_same_interval_as_partial_fill():
+    from services.ashare_allocation import reconcile_plan
+
+    plan = {
+        "trade_cursor": 0,
+        "observed_units": {"600000": 0.0},
+        "orders": {
+            "600000": {"remaining_units": 3300.0, "target_units": 3300.0, "selected": True},
+        },
+    }
+    # Partial fill of 100sh AND manual inventory correction to 3300sh (+3200 unexplained delta!)
+    trades = [{"id": 1, "symbol": "600000", "direction": "BUY", "units": 100.0}]
+    holdings = [{"symbol": "600000", "units": 3300.0}]
+    reconciled = reconcile_plan(plan, trades, holdings)
+    assert reconciled["orders"]["600000"]["remaining_units"] == 0
+    assert reconciled["orders"]["600000"]["cancel_reason"] == "inventory_changed_outside_plan"
+
+
+def test_factor_context_refuses_cross_model_stale_list_on_incomplete_switch(monkeypatch, tmp_path):
+    from jobs.market_monitor_quotes import build_behavioral_factor_context
+
+    histories = _universe_histories(9, periods=420)
+    state_file = tmp_path / "shared_factor.json"
+    now = datetime(2026, 11, 30, 10, 0, tzinfo=TZ)
+    stocks = [{"symbol": s, "market": "a"} for s in sorted(histories)]
+    monkeypatch.setattr("utils.market_data_provider.get_history_data", lambda *a, **kw: None)
+
+    p7_fac = build_behavioral_factor_context(
+        stocks, state_path=state_file, now=now, model_key=LEGACY_MODEL_KEY, histories_cache=histories,
+    )
+    assert p7_fac
+
+    # Switch to Route B with 1 missing stock history -> MUST refuse to reuse P7 frozen list
+    partial = {k: v for k, v in histories.items() if k != "600000"}
+    rb_fac = build_behavioral_factor_context(
+        stocks, state_path=state_file, now=now, model_key=E30_MODEL_KEY, histories_cache=partial,
+    )
+    assert rb_fac == {}
+
+
+def test_prepare_account_plan_rejects_timestamp_expired_quote_even_when_flag_false(monkeypatch, tmp_path):
+    from datetime import timedelta, timezone
+
+    now = datetime(2026, 11, 27, 10, 0, tzinfo=TZ)
+    histories = _universe_histories(4, periods=300)
+    factors = {
+        "600000": {"selected": True, "expected_return_pct": 8.0, "target_weight_pct": 33.0, "target_revision": "2026-11-23", "low_confidence": False},
+    }
+
+    class _DT(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.replace(tzinfo=None) if tz is None else now.astimezone(tz)
+
+    monkeypatch.setattr("utils.market_data_provider.datetime", _DT)
+    expired_prices = {
+        "600000": {
+            "price": 10.0,
+            "is_stale": False,
+            "fetched_at": (now - timedelta(minutes=10)).astimezone(timezone.utc).isoformat(),
+        }
+    }
+    with pytest.raises(ValueError, match="target_security_price_missing"):
+        prepare_account_plan(
+            account="real", holdings=[], trades=[], cash=100_000.0, pending_cash=0.0,
+            prices=expired_prices, factors=factors, state_path=tmp_path / "exp_alloc.json",
+            now=now, history_loader=lambda s: histories[s], model_key=ROUTE_B_MODEL_KEY,
+        )
+
+
+def test_shadow_p7_multi_pending_settlement_unrelated_buy_sell_reset_odd_lot_and_live_fail(monkeypatch, tmp_path):
+    from datetime import timedelta
+
+    histories = {
+        f"60000{i}": _make_history(100 + i, drift=0.0012 + 0.0003 * i, vol=0.010, periods=420)
+        for i in range(6)
+    }
+    monkeypatch.setattr("utils.market_data_provider.get_history_data", lambda s, period, **kw: histories[s])
+    cfg = {"ashare_allocation_model": ROUTE_B_MODEL_KEY, "ashare_shadow_model": MODEL_KEY, "ashare_shadow_cycles": 4, "trading_mode": "active_profit"}
+    stocks = [{"symbol": s, "name": s, "market": "a"} for s in sorted(histories)]
+    full_prices = {s: {"price": 10.0} for s in histories}
+    gates_hold = {s["symbol"]: {"allow": False} for s in stocks}
+    gates_allow = {s["symbol"]: {"allow": True} for s in stocks}
+
+    # 1. Multiple HK pending settlements masking each other: 95k initial settles at T+2 even when real adds 120k new pending
+    multi_tracker = tmp_path / "multi_pending.json"
+    run_shadow_p7_round(
+        config=cfg, prices=full_prices, all_stocks=stocks, real_holdings=[], real_cash=5_000.0,
+        real_pending_cash=95_000.0, real_trades=[], real_actionable=[], real_plan={"status": "optimal", "exit_only": False},
+        now=datetime(2026, 11, 2, 10, 0, tzinfo=TZ), tracker_path=multi_tracker,
+        alloc_state_path=tmp_path / "mpa.json", factor_state_path=tmp_path / "mpf.json",
+        report_md_path=tmp_path / "mp.md", report_json_path=tmp_path / "mp.json",
+        history_loader=lambda s: histories[s], entry_gates_by_symbol=gates_hold,
+    )
+    # Two sessions later (T+2), real account has a new 120k pending sale (> 95k)
+    run_shadow_p7_round(
+        config=cfg, prices=full_prices, all_stocks=stocks, real_holdings=[], real_cash=100_000.0,
+        real_pending_cash=120_000.0, real_trades=[], real_actionable=[], real_plan={"status": "optimal", "exit_only": False},
+        now=datetime(2026, 11, 4, 10, 0, tzinfo=TZ), tracker_path=multi_tracker,
+        alloc_state_path=tmp_path / "mpa.json", factor_state_path=tmp_path / "mpf.json",
+        report_md_path=tmp_path / "mp.md", report_json_path=tmp_path / "mp.json",
+        history_loader=lambda s: histories[s], entry_gates_by_symbol=gates_hold,
+    )
+    saved_mp = json.loads(multi_tracker.read_text(encoding="utf-8"))
+    assert saved_mp["shadow_cash"] == 100_000.0
+    assert saved_mp["shadow_pending_cash"] == 0.0
+
+    # 2. Unrelated missing buy target 600001 does NOT block legal SELL of 600000; odd-lot 390sh sells 390sh
+    sell_miss_tracker = tmp_path / "sell_miss.json"
+    mixed_plan = {
+        "model": MODEL_KEY, "account": "shadow_p7", "revision": "r-mix", "week": [2026, 45],
+        "effective_at": "2026-11-02T09:30:00+08:00", "exit_only": False, "trade_cursor": 1,
+        "orders": {
+            "600000": {"remaining_units": -490, "reason": "exit_top7", "selected": False, "target_weight_pct": 0.0, "target_units": 0, "baseline_units": 490},
+            "600001": {"remaining_units": 500, "reason": "cost_regularized_rebalance", "selected": True, "target_weight_pct": 20.0, "target_units": 500, "baseline_units": 0},
+        },
+        "solver": {"status": "optimal"},
+    }
+    monkeypatch.setattr("services.shadow_p7_tracker.prepare_account_plan", lambda **kw: mixed_plan)
+    partial_sell_px = {s: {"price": 10.0} for s in histories if s != "600001"}
+    real_hold_odd = [{"symbol": "600000", "name": "600000", "market": "a", "units": 490, "cost": 10.0}]
+    today_buy = [{"id": 1, "symbol": "600000", "direction": "BUY", "units": 100, "trade_date": "2026-11-02"}]
+    run_shadow_p7_round(
+        config=cfg, prices=partial_sell_px, all_stocks=stocks, real_holdings=real_hold_odd, real_cash=95_100.0,
+        real_pending_cash=0.0, real_trades=today_buy, real_actionable=[], real_plan={"status": "optimal", "exit_only": False},
+        now=datetime(2026, 11, 2, 10, 0, tzinfo=TZ), tracker_path=sell_miss_tracker,
+        alloc_state_path=tmp_path / "sma.json", factor_state_path=tmp_path / "smf.json",
+        report_md_path=tmp_path / "sm.md", report_json_path=tmp_path / "sm.json",
+        history_loader=lambda s: histories[s], entry_gates_by_symbol=gates_allow,
+    )
+    saved_sm = json.loads(sell_miss_tracker.read_text(encoding="utf-8"))
+    sell_trades = [t for t in saved_sm["shadow_trades"] if t.get("source") == "shadow_p7" and t["direction"] == "SELL"]
+    assert len(sell_trades) == 1
+    assert sell_trades[0]["units"] == 390.0
+    assert saved_sm["daily_nav"]["2026-11-02"]["incomplete"] is True
+
+    # 3. Switching Route B -> P7 (real loses money) -> back to Route B resets comparison baseline cleanly
+    monkeypatch.undo()
+    monkeypatch.setattr("utils.market_data_provider.get_history_data", lambda s, period, **kw: histories[s])
+    reset_tracker = tmp_path / "reset_tracker.json"
+    run_shadow_p7_round(
+        config=cfg, prices=full_prices, all_stocks=stocks, real_holdings=[], real_cash=100_000.0,
+        real_pending_cash=0.0, real_trades=[], real_actionable=[], real_plan={"status": "optimal", "exit_only": False},
+        now=datetime(2026, 11, 2, 10, 0, tzinfo=TZ), tracker_path=reset_tracker,
+        alloc_state_path=tmp_path / "rta.json", factor_state_path=tmp_path / "rtf.json",
+        report_md_path=tmp_path / "rt.md", report_json_path=tmp_path / "rt.json",
+        history_loader=lambda s: histories[s], entry_gates_by_symbol=gates_hold,
+    )
+    # User switches primary to P7 for a day and loses 5,000 in real account
+    run_shadow_p7_round(
+        config=dict(cfg, ashare_allocation_model=MODEL_KEY), prices=full_prices, all_stocks=stocks,
+        real_holdings=[], real_cash=95_000.0, real_pending_cash=0.0,
+        real_trades=[{"id": 10, "symbol": "600001", "direction": "SELL", "units": 500, "trade_date": "2026-11-03"}],
+        real_actionable=[], real_plan={"status": "optimal", "exit_only": False},
+        now=datetime(2026, 11, 3, 10, 0, tzinfo=TZ), tracker_path=reset_tracker,
+        alloc_state_path=tmp_path / "rta.json", factor_state_path=tmp_path / "rtf.json",
+        report_md_path=tmp_path / "rt.md", report_json_path=tmp_path / "rt.json",
+        history_loader=lambda s: histories[s], entry_gates_by_symbol=gates_hold,
+    )
+    # User switches back to Route B -> tracker restarts fresh at 95,000 equity without inheriting P7-era loss
+    run_shadow_p7_round(
+        config=cfg, prices=full_prices, all_stocks=stocks, real_holdings=[], real_cash=95_000.0,
+        real_pending_cash=0.0,
+        real_trades=[{"id": 10, "symbol": "600001", "direction": "SELL", "units": 500, "trade_date": "2026-11-03"}],
+        real_actionable=[], real_plan={"status": "optimal", "exit_only": False},
+        now=datetime(2026, 11, 4, 10, 0, tzinfo=TZ), tracker_path=reset_tracker,
+        alloc_state_path=tmp_path / "rta.json", factor_state_path=tmp_path / "rtf.json",
+        report_md_path=tmp_path / "rt.md", report_json_path=tmp_path / "rt.json",
+        history_loader=lambda s: histories[s], entry_gates_by_symbol=gates_hold,
+    )
+    saved_rt = json.loads(reset_tracker.read_text(encoding="utf-8"))
+    assert saved_rt["initial_equity"] == 95_000.0
+    assert saved_rt["initial_trade_cursor"] == 10
+    assert saved_rt["live_trade_count_since_start"] == 0
+    assert saved_rt["daily_nav"]["2026-11-04"]["live_return_pct"] == 0.0
+
+    # 4. 4 weeks where real_plan is None MUST NOT advance completed_cycles or finalize evaluation
+    no_live_tracker = tmp_path / "no_live.json"
+    for w in range(4):
+        for d in (0, 2, 4):
+            dt = datetime(2026, 11, 2 + w * 7 + d, 14, 56 if d == 4 else 10, tzinfo=TZ)
+            st_nl = run_shadow_p7_round(
+                config=cfg, prices=full_prices, all_stocks=stocks, real_holdings=[], real_cash=100_000.0,
+                real_pending_cash=0.0, real_trades=[], real_actionable=[], real_plan=None,
+                now=dt, tracker_path=no_live_tracker,
+                alloc_state_path=tmp_path / "nla.json", factor_state_path=tmp_path / "nlf.json",
+                report_md_path=tmp_path / "nl.md", report_json_path=tmp_path / "nl.json",
+                history_loader=lambda s: histories[s], entry_gates_by_symbol=gates_hold,
+            )
+    assert st_nl["completed_cycles"] == 0
+    assert st_nl["evaluation_done"] is False
+    saved_nl = json.loads(no_live_tracker.read_text(encoding="utf-8"))
+    assert saved_nl["live_plan_errors"] == 12
 
