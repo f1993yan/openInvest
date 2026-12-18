@@ -331,6 +331,20 @@ object LocalEngineBridge {
         }
     }
 
+    fun getRouteBVsP7Comparison(
+        context: Context,
+        onResult: (Result<RouteBVsP7ComparisonResponse>) -> Unit
+    ) {
+        runEngineTask(context, onResult) { engine ->
+            val rawJson = engine.callAttr("get_route_b_vs_p7_comparison_local").toString()
+            val parsed = gson.fromJson(rawJson, RouteBVsP7ComparisonResponse::class.java)
+            if (!parsed.success) {
+                throw IllegalStateException(parsed.error ?: "读取路线B与P7对比失败")
+            }
+            parsed
+        }
+    }
+
     fun clearCache(context: Context, retentionMonths: Int, onResult: (Result<ConfigResponse>) -> Unit) {
         runEngineTask(context, onResult) { engine ->
             val rawJson = engine.callAttr("clear_cache_local", retentionMonths).toString()

@@ -10,7 +10,18 @@
 
 1. **统一源头**：Python 算法基座的代码源头位于项目根目录的 `core/`, `utils/`, `agents/`, `db/`, `jobs/` 文件夹中。
 2. **编译期拷贝**：在编译 APK 时，`openinvest-core` 模块的 Gradle 任务 `copyPythonSources` 会在 `preBuild` 阶段自动将上述基座文件夹拷贝到 `app/openinvest-core/src/main/python/`。
-3. **Git 忽略**：`app/openinvest-core/src/main/python/` 目录已被加入 `.gitignore` 且不包含在 Git 仓库中。这确保了开发者在日常开发中**只需维护一份 Python 代码**（即根目录下的桌面版代码），编译时 Android 客户端会自动拉取最新算法基座进行打包。
+3. **Git 忽略**：`app/openinvest-core/src/main/python/` 目录已被加入 `.gitignore` 且不包含在 Git 仓库中。这确保了开发者在日常开发中**只需维护一份 Python 桌面代码**，编译时 Android 客户端会自动拉取最新算法基座（`core`, `utils`, `agents`, `db`, `jobs`, `services`）及 `python_android/` 适配层进行打包，并过滤运行态 `.json`/`.md`/`.db` 文件。
+
+---
+
+## 1.1 独立本地引擎 (`phone_engine.py`, 2026-12 更新)
+
+当前 APK 已全面切为**纯本地独立运行**（无服务器连接），`LocalEngineBridge.kt` 直接调用 `phone_engine.py`：
+- **`init_phone_env(...)`**：初始化 Chaquopy 环境、纯 Python 交易日历垫片、纯 NumPy 组合求解器（`_numpy_optimize_iv_ntz_portfolio` / `_numpy_optimize_portfolio`），并将 `db/`、`services.ashare_allocation` 与 `services.shadow_p7_tracker` 状态路径全部重定向至 Android `filesDir`。
+- **`refresh_prices_local()`**：3 分钟本地拉取腾讯/新浪实时报价、评估买卖点触发并对 `shadow_p7` 当日净值进行轻量化估值刷新。
+- **`run_full_analysis_local()`**：执行与桌面端一致的完整轮次（`ashare_e30_v1` / `a_share_behavioral_v1`、`hk_spatio_temporal_factor`、路线 B 组合优化 + `compute_cv_exposure_cap`、重复交易/涨跌停护栏、`run_shadow_p7_round` 影子对照）。
+- **`get_route_b_vs_p7_comparison_local()`**：为 `RouteBVsP7Dialog.kt` 提供路线 B 与原生产 P7 的**每日收益曲线**（`daily_curve`）、目标名单对比（`route_b_targets` / `p7_targets`）、CV 限仓状态（`cv_exposure`）、逐只标的**持仓差异与变化说明**（`holding_diffs`）及调仓动作差异（`operation_diffs`）。
+- **`run_daily_selection_local(...)`**：每日 12:00 / 15:00（`Asia/Shanghai`）本地聚合国内快讯与东方财富板块资金流完成 A 股选股。
 
 ---
 

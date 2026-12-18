@@ -11,7 +11,7 @@
 | 路线 B：`ashare_e30_cv_iv_v1` | `ashare_e30_v1` | `strict_top4_e30_v1`，严格前四 | 周度波动率控制（CV）+ 逆波动锚定与交易成本（IV_NTZ） |
 | P7：`ashare_transaction_cost_regularized_v1` | `a_share_behavioral_v1` | `fixed_top7_v1`，前七保留、前四新开 | 预期收益、协方差风险及 L1/L2 换手成本 |
 
-桌面监控生成计划，Direct/HTTP 后端读取剩余订单。港股的时空动量与 20 日目标冻结不变。Android Chaquopy 本地引擎不运行 CVXPY，不能代替后端执行计划。
+桌面监控生成计划，Direct/HTTP 后端读取剩余订单。港股的时空动量与 20 日目标冻结不变。Android Chaquopy 独立本地引擎（`phone_engine.py`）已通过纯 NumPy 求解器（`_numpy_optimize_iv_ntz_portfolio` / `_numpy_optimize_portfolio`）完整同步路线 B、P7 与 `shadow_p7` 本地对照，并在 App 内提供每日收益曲线图及持仓差异变化说明。
 
 原先每只股票分别优化，再用卖出评分与 5 个百分点免交易带筛选，可能让目标外持仓长期占用现金。新模型在同一预算里同时决定所有目标仓位与现金，按下述规则选出的账户名单以外的 A 股目标强制为零，不再要求技术止损或止盈触发才允许退出。
 

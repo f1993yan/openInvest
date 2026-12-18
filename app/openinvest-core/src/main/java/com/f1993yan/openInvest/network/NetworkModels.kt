@@ -8,8 +8,25 @@ data class SnapshotResponse(
     val total_assets_cny: Double,
     val t2_pending_cash_cny: Double = 0.0,
     val total_cash_cny: Double = 0.0,
+    val allocation_model: String? = null,
+    val shadow_model: String? = null,
     val counts: Map<String, Int>?,
     val rows: List<HoldingRow>?
+)
+
+data class PortfolioOptimizerInfo(
+    val model: String? = null,
+    val account: String? = null,
+    val plan_revision: String? = null,
+    val membership_policy: String? = null,
+    val retention_rank: Int? = null,
+    val verdict: String? = null,
+    val units: Double? = null,
+    val alloc_cny: Double? = null,
+    val target_weight_pct: Double? = null,
+    val remaining_units: Double? = null,
+    val reason: String? = null,
+    val selected: Boolean? = null,
 )
 
 data class HoldingRow(
@@ -34,6 +51,7 @@ data class HoldingRow(
     val llm_review: LlmReview? = null,
     val behavioral_factor: BehavioralFactor? = null,
     val hk_spatio_factor: HkSpatioFactor? = null,
+    val portfolio_optimizer: PortfolioOptimizerInfo? = null,
     val error: String? = null,
     val success: Boolean = true,
     var _is_resolving: Boolean = false
@@ -213,7 +231,105 @@ data class LocalRefreshResult(
     val success: Boolean = false,
     val snapshot: SnapshotResponse? = null,
     val confirmed_alerts: List<ConfirmedAlert>? = null,
+    val shadow_alert: String? = null,
     val error: String? = null
+)
+
+data class DailyCurvePoint(
+    val date: String = "",
+    val live_equity: Double = 0.0,
+    val shadow_equity: Double = 0.0,
+    val live_return_pct: Double = 0.0,
+    val shadow_return_pct: Double = 0.0,
+    val diff_pp: Double = 0.0,
+    val incomplete: Boolean = false
+)
+
+data class HoldingDiffItem(
+    val symbol: String = "",
+    val name: String = "",
+    val market: String = "a",
+    val live_units: Double = 0.0,
+    val shadow_units: Double = 0.0,
+    val units_diff: Double = 0.0,
+    val live_weight_pct: Double = 0.0,
+    val shadow_weight_pct: Double = 0.0,
+    val weight_diff_pp: Double = 0.0,
+    val live_market_value: Double = 0.0,
+    val shadow_market_value: Double = 0.0,
+    val price: Double = 0.0,
+    val change_pct: Double = 0.0,
+    val route_b_selected: Boolean = false,
+    val p7_selected: Boolean = false,
+    val p7_retention_rank: Int = 0,
+    val status: String = "same",
+    val status_label: String = "",
+    val explanation: String = ""
+)
+
+data class ModelTargetItem(
+    val symbol: String = "",
+    val name: String = "",
+    val selected: Boolean = false,
+    val retention_rank: Int = 0,
+    val target_weight_pct: Double = 0.0
+)
+
+data class CvExposureInfo(
+    val available: Boolean = false,
+    val triggered: Boolean = false,
+    val fallback: Boolean = false,
+    val limit_pct: Double = 95.0,
+    val cash_reserve_floor_pct: Double = 5.0,
+    val sigma20_pct: Double = 0.0,
+    val sigma252_pct: Double = 0.0,
+    val p80_pct: Double = 0.0,
+    val as_of: String = ""
+)
+
+data class OperationDiffItem(
+    val date: String = "",
+    val time: String = "",
+    val week: String = "",
+    val live_summary: String = "",
+    val shadow_summary: String = "",
+    val diff_note: String = ""
+)
+
+data class RouteBVsP7ComparisonResponse(
+    val success: Boolean = false,
+    val error: String? = null,
+    val initialized: Boolean = false,
+    val primary_model: String = "ashare_e30_cv_iv_v1",
+    val primary_label: String = "路线B (E30 + CV风控 + IV-NTZ)",
+    val shadow_model: String = "ashare_transaction_cost_regularized_v1",
+    val shadow_label: String = "原生产P7 (行为因子 + Top7保留)",
+    val start_date: String = "",
+    val end_date: String = "",
+    val completed_cycles: Int = 0,
+    val target_cycles: Int = 4,
+    val initial_equity_cny: Double = 0.0,
+    val live_equity_cny: Double = 0.0,
+    val shadow_equity_cny: Double = 0.0,
+    val live_return_pct: Double = 0.0,
+    val shadow_return_pct: Double = 0.0,
+    val return_diff_pp: Double = 0.0,
+    val live_max_dd_pct: Double = 0.0,
+    val shadow_max_dd_pct: Double = 0.0,
+    val dd_diff_pp: Double = 0.0,
+    val live_cash_cny: Double = 0.0,
+    val shadow_cash_cny: Double = 0.0,
+    val live_trades: Int = 0,
+    val shadow_trades: Int = 0,
+    val below_expectation: Boolean = false,
+    val reasons: List<String>? = null,
+    val daily_curve: List<DailyCurvePoint>? = null,
+    val holding_diffs: List<HoldingDiffItem>? = null,
+    val route_b_targets: List<ModelTargetItem>? = null,
+    val p7_targets: List<ModelTargetItem>? = null,
+    val cv_exposure: CvExposureInfo? = null,
+    val summary_notes: List<String>? = null,
+    val operation_diffs: List<OperationDiffItem>? = null
 )
 
 data class SymbolSearchItem(

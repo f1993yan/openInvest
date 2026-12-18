@@ -159,6 +159,7 @@ fun MainScreen(modifier: Modifier = Modifier) {
     var searchQuery by remember { mutableStateOf("") }
     var showSettings by remember { mutableStateOf(false) }
     var showNews by remember { mutableStateOf(false) }
+    var showRouteBComparison by remember { mutableStateOf(false) }
     var selectedSelectionStock by remember { mutableStateOf<SelectionStock?>(null) }
     var activeCommitteeSymbol by remember { mutableStateOf<String?>(null) }
     var activeCommitteeRow by remember { mutableStateOf<HoldingRow?>(null) }
@@ -249,6 +250,9 @@ fun MainScreen(modifier: Modifier = Modifier) {
                             saveLocalFile(context, "resolved_snapshot.json", gson.toJson(snap))
                         }
                         handleConfirmedAlerts(res.confirmed_alerts.orEmpty())
+                        res.shadow_alert?.takeIf { it.isNotBlank() }?.let { alertMsg ->
+                            showNotification(context, "路线B vs P7 对照提醒", alertMsg)
+                        }
                     },
                     onFailure = { err ->
                         Toast.makeText(context, "本地刷新失败: ${err.message}", Toast.LENGTH_SHORT).show()
@@ -425,6 +429,13 @@ fun MainScreen(modifier: Modifier = Modifier) {
             }
 
             Row(verticalAlignment = Alignment.CenterVertically) {
+                IconButton(onClick = { showRouteBComparison = true }) {
+                    Icon(
+                        imageVector = Icons.Default.ShowChart,
+                        contentDescription = "路线B与P7收益曲线及持仓差异",
+                        tint = IndigoPrimary
+                    )
+                }
                 IconButton(onClick = {
                     showNews = true
                     LocalEngineBridge.fetchNews(context) { newsRes ->
@@ -561,7 +572,64 @@ fun MainScreen(modifier: Modifier = Modifier) {
                 }
             }
 
-            Spacer(modifier = Modifier.height(12.dp))
+            Spacer(modifier = Modifier.height(10.dp))
+
+            // --- Route B vs Shadow P7 Quick Entry Card ---
+            Card(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { showRouteBComparison = true },
+                shape = RoundedCornerShape(12.dp),
+                colors = CardDefaults.cardColors(containerColor = Color.White),
+                border = BorderStroke(1.dp, IndigoLight)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                        Box(
+                            modifier = Modifier
+                                .size(28.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(IndigoLight),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.ShowChart,
+                                contentDescription = null,
+                                tint = IndigoPrimary,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Column {
+                            Text(
+                                text = "路线B (E30 CV-IV) vs 原生产P7",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = TextPrimary
+                            )
+                            Text(
+                                text = "查看每日收益曲线图与持仓差异变化说明",
+                                fontSize = 10.sp,
+                                color = TextSecondary
+                            )
+                        }
+                    }
+                    Icon(
+                        imageVector = Icons.Default.ChevronRight,
+                        contentDescription = null,
+                        tint = IndigoPrimary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
 
             // --- Search Bar ---
             OutlinedTextField(
@@ -919,6 +987,17 @@ fun MainScreen(modifier: Modifier = Modifier) {
                 TextButton(onClick = { showReleaseT2Confirm = false }) {
                     Text("取消", color = Color.Gray)
                 }
+            }
+        )
+    }
+
+    if (showRouteBComparison) {
+        RouteBVsP7Dialog(
+            onClose = { showRouteBComparison = false },
+            onSnapshotUpdated = { snap ->
+                snapshot = snap
+                isCommitteeUpdated = true
+                saveLocalFile(context, "resolved_snapshot.json", gson.toJson(snap))
             }
         )
     }

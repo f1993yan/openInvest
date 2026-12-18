@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased (2026-12-18)
+
+### Android APK 同步桌面路线 B 与 P7 对照
+
+* **standalone-route-b:** Android APK（`app/`）完全同步桌面端最新 A 股生产算法（路线 B `ashare_e30_cv_iv_v1` + `ashare_e30_v1` 严格前四 + `compute_cv_exposure_cap` 周度波动率限仓 + `shadow_p7_tracker` 原生产 P7 影子对照），纯本地运行不依赖桌面/HTTP 后端。
+* **numpy-portfolio-solver:** `app/openinvest-core/src/main/python_android/phone_engine.py` 为缺少 CVXPY 的 Chaquopy 环境补充纯 NumPy FISTA / 近端梯度求解器（`_numpy_optimize_iv_ntz_portfolio` 与 `_numpy_optimize_portfolio`），与桌面 CVXPY 解的权重误差保持在 `1e-4` 以内，约束残差 `< 1e-6`。
+* **route-b-vs-p7-ui:** App 内新增 `RouteBVsP7Dialog.kt` 对比视图与顶部/概览快捷入口，原生绘制路线 B 与原生产 P7 的**每日收益曲线图**（支持点击查看每日净值、收益率与 `pp` 差值），展示 CV 波动率限仓状态、严格前四 vs 合格前七名单对比，以及逐只标的**持仓差异与变化说明**、近期调仓动作差异时间线。
+* **service-sync:** `AutoRefreshService.kt` 维持每 3 分钟本地价格刷新（含影子 P7 当日估值微调）与每日 12:00 / 15:00 本地选股，A 股盘中每 5 轮（约 15 分钟）自动推进一轮完整本地因子/组合与影子 P7 记账；`StockCard` 保持禁止点击进入详情，顶部目标栏在 E30 模式下显示 `"路线B · E30目标前四"`。
+* **packaging-fix:** 修复 `openinvest-core/build.gradle.kts` `copyPythonSources` 过滤规则，确保 `services/shadow_p7_tracker.py` 等算法源码正常打包而仅跳过运行态 `.json`/`.md` 文件。
+
 ## Unreleased (2026-12-17)
 
 ### A 股组合
