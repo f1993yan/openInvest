@@ -92,7 +92,12 @@ class AutoRefreshService : Service() {
     private var isPriceRefreshing = false
 
     @Volatile
+    private var isFullAnalysisRunning = false
+
+    @Volatile
     private var isSelectionRunning = false
+
+    private var refreshCycleCount = 0
 
     inner class LocalBinder : Binder() {
         fun getService(): AutoRefreshService = this@AutoRefreshService
@@ -253,12 +258,21 @@ class AutoRefreshService : Service() {
         }
     }
 
+    private fun isAShareTradingHours(now: ZonedDateTime): Boolean {
+        val day = now.dayOfWeek.value // 1=Mon .. 7=Sun
+        if (day > 5) return false
+        val hhmm = now.hour * 100 + now.minute
+        return (hhmm in 930..1135) || (hhmm in 1300..1505)
+    }
+
     private fun executeLocalPriceRefresh() {
         if (isPriceRefreshing) {
             Log.d(TAG, "Local price refresh already in progress, skipping")
             return
         }
         isPriceRefreshing = true
+        refreshCycleCount += 1
+        val cycleIndex = refreshCycleCount
         LocalEngineBridge.refreshPrices(this) { result ->
             isPriceRefreshing = false
             result.fold(
@@ -268,13 +282,43 @@ class AutoRefreshService : Service() {
                         saveLocalFile(this, "resolved_snapshot.json", gson.toJson(snap))
                         notifySnapshotUpdated(snap)
                     }
-                    val nowLabel = ZonedDateTime.now(SHANGHAI_ZONE).format(TIME_FMT)
+                    val nowDt = ZonedDateTime.now(SHANGHAI_ZONE)
+                    val nowLabel = nowDt.format(TIME_FMT)
                     updateForegroundNotification("行情已更新 $nowLabel · 每3分钟刷新 · 12:00/15:00选股")
                     handleConfirmedAlerts(refreshRes.confirmed_alerts.orEmpty())
-                    Log.d(TAG, "3-minute local price refresh completed at $nowLabel")
+                    Log.d(TAG, "3-minute local price refresh completed at $nowLabel (cycle=$cycleIndex)")
+
+                    // Every 5th 3-minute cycle (~15 min) during A-share trading hours,
+                    // update Route B allocation plan and isolated Shadow P7 tracker.
+                    if (cycleIndex % 5 == 0 && isAShareTradingHours(nowDt) && !isFullAnalysisRunning) {
+                        executePeriodicFullAnalysis()
+                    }
                 },
                 onFailure = { err ->
                     Log.w(TAG, "Local price refresh failed: ${err.message}")
+                }
+            )
+        }
+    }
+
+    private fun executePeriodicFullAnalysis() {
+        if (isFullAnalysisRunning) return
+        isFullAnalysisRunning = true
+        LocalEngineBridge.runFullAnalysis(this) { result ->
+            isFullAnalysisRunning = false
+            result.fold(
+                onSuccess = { res ->
+                    res.snapshot?.let { snap ->
+                        saveLocalFile(this, "resolved_snapshot.json", gson.toJson(snap))
+                        notifySnapshotUpdated(snap)
+                    }
+                    handleConfirmedAlerts(res.confirmed_alerts.orEmpty())
+                    res.shadow_alert?.takeIf { it.isNotBlank() }?.let { alertMsg ->
+                        showNotification(this, "路线B vs P7 对照提醒", alertMsg)
+                    }
+                },
+                onFailure = { err ->
+                    Log.w(TAG, "Background Route B / Shadow P7 round failed: ${err.message}")
                 }
             )
         }

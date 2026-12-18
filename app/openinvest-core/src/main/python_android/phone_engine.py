@@ -110,6 +110,38 @@ def _install_portfolio_solver_fallback() -> None:
 
     import core.transaction_cost_portfolio as tcp
 
+    def _project_box_sum(v: np.ndarray, lo: np.ndarray, hi: np.ndarray, cap: float) -> np.ndarray:
+        x = np.clip(v, lo, hi)
+        if x.sum() <= cap + 1e-12:
+            return x
+        lo_lam = 0.0
+        hi_lam = float(np.max(v - lo)) + 1.0
+        for _ in range(60):
+            mid = 0.5 * (lo_lam + hi_lam)
+            s = float(np.clip(v - mid, lo, hi).sum())
+            if s > cap:
+                lo_lam = mid
+            else:
+                hi_lam = mid
+        return np.clip(v - hi_lam, lo, hi)
+
+    def _constraint_violation(
+        w: np.ndarray,
+        upper: np.ndarray,
+        current: np.ndarray,
+        budget_fraction: float,
+        floor: float,
+        gross_cap: float,
+        cost_rate: float,
+    ) -> tuple[float, float, float]:
+        est_cost = cost_rate * float(np.sum(np.abs(w - current)))
+        cash_w = budget_fraction - est_cost - float(w.sum())
+        v1 = float(np.max(np.maximum(-w, 0.0))) if len(w) else 0.0
+        v2 = float(np.max(np.maximum(w - upper * (1.0 - est_cost), 0.0))) if len(w) else 0.0
+        v3 = max(0.0, floor * (1.0 - est_cost) - cash_w)
+        v4 = max(0.0, float(w.sum()) - gross_cap * (1.0 - est_cost))
+        return est_cost, cash_w, max(v1, v2, v3, v4)
+
     def _numpy_optimize_portfolio(
         *,
         symbols: list[str],
@@ -150,25 +182,9 @@ def _install_portfolio_solver_fallback() -> None:
         exit_cost = cost_rate * float(current.sum())
         attainable_cash = max(0.0, (budget_fraction - exit_cost) / max(1.0 - exit_cost, 1e-12))
         floor = min(max(cash_reserve, 0.0), attainable_cash)
-        max_sum = max(0.0, min(budget_fraction - floor, parameters.max_gross_weight - fixed_weight))
+        gross_cap = max(0.0, parameters.max_gross_weight - fixed_weight)
+        max_sum = max(0.0, min(budget_fraction - floor, gross_cap))
 
-        def _project_box_sum(v: np.ndarray, lo: np.ndarray, hi: np.ndarray, cap: float) -> np.ndarray:
-            x = np.clip(v, lo, hi)
-            if x.sum() <= cap + 1e-12:
-                return x
-            # Bisection for Lagrange multiplier lambda >= 0: sum(clip(v - lam, lo, hi)) == cap
-            lo_lam = 0.0
-            hi_lam = float(np.max(v - lo)) + 1.0
-            for _ in range(60):
-                mid = 0.5 * (lo_lam + hi_lam)
-                s = float(np.clip(v - mid, lo, hi).sum())
-                if s > cap:
-                    lo_lam = mid
-                else:
-                    hi_lam = mid
-            return np.clip(v - hi_lam, lo, hi)
-
-        # Smooth Lipschitz constant of (risk_aversion/2) w^T Cov w + (l2_turnover/2) ||w-current||^2
         eig_max = float(np.max(np.linalg.eigvalsh(cov))) if n > 0 else 0.0
         L = max(1e-4, parameters.risk_aversion * max(0.0, eig_max) + parameters.l2_turnover)
         step = 1.0 / L
@@ -176,34 +192,33 @@ def _install_portfolio_solver_fallback() -> None:
         w = _project_box_sum(current.copy(), np.zeros(n), upper, max_sum)
         lo_vec = np.zeros(n)
 
-        for _ in range(300):
-            # Gradient of smooth part to MAXIMIZE: mu - risk_aversion * Cov @ w - l2_turnover * (w - current)
+        for _ in range(400):
             grad = mu - parameters.risk_aversion * (cov @ w) - parameters.l2_turnover * (w - current)
             z = w + step * grad
-            # Proximal step for -cost_rate * ||w - current||_1 (soft-thresholding around current)
             diff = z - current
             thresh = step * cost_rate
             w_prox = current + np.sign(diff) * np.maximum(np.abs(diff) - thresh, 0.0)
-            # Enforce exact cost-adjusted gross cap iteratively (2 fixed-point passes)
-            est_cost = cost_rate * float(np.sum(np.abs(w_prox - current)))
-            eff_cap = max(
-                0.0,
-                min(
-                    budget_fraction - est_cost - floor * (1.0 - est_cost),
-                    (parameters.max_gross_weight - fixed_weight) * (1.0 - est_cost),
-                ),
-            )
-            eff_hi = upper * max(0.0, 1.0 - est_cost)
-            w_next = _project_box_sum(w_prox, lo_vec, eff_hi, eff_cap)
-            if np.max(np.abs(w_next - w)) < 1e-8:
-                w = w_next
+            for _pass in range(2):
+                est_cost = cost_rate * float(np.sum(np.abs(w_prox - current)))
+                eff_cap = max(
+                    0.0,
+                    min(
+                        budget_fraction - est_cost - floor * (1.0 - est_cost),
+                        gross_cap * (1.0 - est_cost),
+                    ),
+                )
+                eff_hi = upper * max(0.0, 1.0 - est_cost)
+                w_prox = _project_box_sum(w_prox, lo_vec, eff_hi, eff_cap)
+            if np.max(np.abs(w_prox - w)) < 1e-9:
+                w = w_prox
                 break
-            w = w_next
+            w = w_prox
 
         w = np.clip(w, 0.0, upper)
         w[upper == 0] = 0.0
-        est_cost = cost_rate * float(np.sum(np.abs(w - current)))
-        cash_w = max(0.0, budget_fraction - est_cost - float(w.sum()))
+        est_cost, cash_w, violation = _constraint_violation(
+            w, upper, current, budget_fraction, floor, gross_cap, cost_rate,
+        )
         obj = float(
             mu @ w
             - 0.5 * parameters.risk_aversion * float(w @ cov @ w)
@@ -217,12 +232,156 @@ def _install_portfolio_solver_fallback() -> None:
             "estimated_cost_weight": float(est_cost),
             "cash_reserve_weight_floor": float(floor),
             "objective": obj,
-            "status": "optimal_numpy",
-            "max_constraint_violation": 0.0,
+            "status": "optimal",
+            "max_constraint_violation": float(violation),
+            "parameters": tcp.asdict(parameters),
+        }
+
+    def _numpy_optimize_iv_ntz_portfolio(
+        *,
+        symbols: list[str],
+        current_weights: dict[str, float],
+        selected: set[str],
+        covariance: np.ndarray,
+        budget_fraction: float = 1.0,
+        fixed_weight: float = 0.0,
+        cash_reserve: float = 0.05,
+        parameters: tcp.AllocationParameters = tcp.PARAMETERS,
+    ) -> dict[str, Any]:
+        """Pure-NumPy solver matching Route B optimize_iv_ntz_portfolio."""
+        n = len(symbols)
+        if not n or not selected or budget_fraction <= 0:
+            return {
+                "model": tcp.ROUTE_B_MODEL_KEY,
+                "weights": {s: 0.0 for s in symbols},
+                "cash_weight": max(0.0, float(budget_fraction)),
+                "estimated_cost_weight": 0.0,
+                "cash_reserve_weight_floor": float(cash_reserve),
+                "status": "cash",
+                "parameters": tcp.asdict(parameters),
+            }
+
+        current = np.array([float(current_weights.get(s, 0.0)) for s in symbols], dtype=float)
+        cov = np.asarray(covariance, dtype=float)
+        if cov.shape != (n, n) or not all(np.isfinite(a).all() for a in (current, cov)):
+            raise ValueError("invalid_portfolio_inputs")
+        if (current < 0).any() or not 0 < budget_fraction <= 1.000001:
+            raise ValueError("invalid_portfolio_budget")
+        cov = 0.5 * (cov + cov.T)
+
+        ix = [j for j, s in enumerate(symbols) if s in selected]
+        if not ix:
+            return {
+                "model": tcp.ROUTE_B_MODEL_KEY,
+                "weights": {s: 0.0 for s in symbols},
+                "cash_weight": max(0.0, float(budget_fraction)),
+                "estimated_cost_weight": 0.0,
+                "cash_reserve_weight_floor": float(cash_reserve),
+                "status": "cash",
+                "parameters": tcp.asdict(parameters),
+            }
+
+        cost_rate = float(parameters.fee_rate + parameters.slippage_rate)
+        exit_cost = cost_rate * float(current.sum())
+        attainable_cash = max(0.0, (budget_fraction - exit_cost) / max(1.0 - exit_cost, 1e-12))
+        floor = min(max(float(cash_reserve), 0.0), attainable_cash)
+        gross_cap = max(0.0, float(parameters.max_gross_weight) - float(fixed_weight))
+        target_gross = max(0.0, min(gross_cap, budget_fraction - floor))
+
+        diag_sub = np.maximum(np.diag(cov[np.ix_(ix, ix)]), 1e-10)
+        priority = 1.0 / np.sqrt(diag_sub)
+        anchor = np.zeros(n, dtype=float)
+        anchor[ix] = tcp._cap_redistribute(priority, cap=float(parameters.max_name_weight), gross=target_gross)
+
+        upper = np.array([parameters.max_name_weight if s in selected else 0.0 for s in symbols], dtype=float)
+        kappa = cost_rate / tcp.NTZ_HALF_WIDTH
+        h_mat = float(parameters.risk_aversion) * cov + kappa * np.eye(n)
+        h_mat = 0.5 * (h_mat + h_mat.T)
+
+        eig_max = float(np.max(np.linalg.eigvalsh(h_mat))) if n > 0 else 0.0
+        L = max(1e-4, eig_max)
+        step = 1.0 / L
+
+        lo_vec = np.zeros(n)
+        init_cap = max(0.0, min(budget_fraction - floor, gross_cap))
+        w = _project_box_sum(current.copy(), lo_vec, upper, init_cap)
+        y = w.copy()
+        t_k = 1.0
+
+        for _ in range(600):
+            grad = h_mat @ (y - anchor)
+            z = y - step * grad
+            diff = z - current
+            thresh = step * cost_rate
+            w_cand = current + np.sign(diff) * np.maximum(np.abs(diff) - thresh, 0.0)
+            for _pass in range(3):
+                est_c = cost_rate * float(np.sum(np.abs(w_cand - current)))
+                eff_cap = max(
+                    0.0,
+                    min(
+                        budget_fraction - est_c - floor * (1.0 - est_c),
+                        gross_cap * (1.0 - est_c),
+                    ),
+                )
+                eff_hi = upper * max(0.0, 1.0 - est_c)
+                w_cand = _project_box_sum(w_cand, lo_vec, eff_hi, eff_cap)
+
+            w_cand = np.clip(w_cand, 0.0, upper)
+            w_cand[upper == 0] = 0.0
+            delta = w_cand - w
+            # Adaptive restart if gradient opposes momentum
+            if float((y - w_cand) @ delta) > 0:
+                t_next = 1.0
+                y_next = w_cand.copy()
+            else:
+                t_next = 0.5 * (1.0 + math.sqrt(1.0 + 4.0 * t_k * t_k))
+                y_next = w_cand + ((t_k - 1.0) / t_next) * delta
+
+            if np.max(np.abs(delta)) < 1e-10:
+                w = w_cand
+                break
+            w = w_cand
+            y = y_next
+            t_k = t_next
+
+        # Exact constraint-preserving final polish via primal proximal step from w
+        for _ in range(4):
+            est_c = cost_rate * float(np.sum(np.abs(w - current)))
+            eff_cap = max(
+                0.0,
+                min(
+                    budget_fraction - est_c - floor * (1.0 - est_c),
+                    gross_cap * (1.0 - est_c),
+                ),
+            )
+            eff_hi = upper * max(0.0, 1.0 - est_c)
+            w = _project_box_sum(w, lo_vec, eff_hi, eff_cap)
+
+        w = np.clip(w, 0.0, upper)
+        w[upper == 0] = 0.0
+        est_cost, cash_w, violation = _constraint_violation(
+            w, upper, current, budget_fraction, floor, gross_cap, cost_rate,
+        )
+        loss = 0.5 * float((w - anchor) @ h_mat @ (w - anchor)) + est_cost
+        return {
+            "model": tcp.ROUTE_B_MODEL_KEY,
+            "weights": dict(zip(symbols, w.tolist())),
+            "anchor": dict(zip(symbols, anchor.tolist())),
+            "cash_weight": float(cash_w),
+            "estimated_cost_weight": float(est_cost),
+            "cash_reserve_weight_floor": float(floor),
+            "objective": -loss,
+            "status": "optimal",
+            "max_constraint_violation": float(violation),
             "parameters": tcp.asdict(parameters),
         }
 
     tcp.optimize_transaction_cost_portfolio = _numpy_optimize_portfolio  # type: ignore[assignment]
+    tcp.optimize_iv_ntz_portfolio = _numpy_optimize_iv_ntz_portfolio  # type: ignore[assignment]
+    if "services.ashare_allocation" in sys.modules:
+        alloc_mod = sys.modules["services.ashare_allocation"]
+        alloc_mod.optimize_transaction_cost_portfolio = _numpy_optimize_portfolio  # type: ignore[attr-defined]
+        alloc_mod.optimize_iv_ntz_portfolio = _numpy_optimize_iv_ntz_portfolio  # type: ignore[attr-defined]
 
 
 def _fetch_eastmoney_fundamentals_direct(symbol: str, market: str = "a") -> Dict[str, Any]:
@@ -380,6 +539,31 @@ def _allocation_state_path() -> Path:
     return _DATA_DIR / "ashare_allocation_state.json"
 
 
+def _shadow_p7_alloc_state_path() -> Path:
+    assert _DATA_DIR is not None
+    return _DATA_DIR / "shadow_p7_allocation_state.json"
+
+
+def _shadow_p7_factor_state_path() -> Path:
+    assert _DATA_DIR is not None
+    return _DATA_DIR / "shadow_p7_behavioral_factor_state.json"
+
+
+def _shadow_p7_tracker_path() -> Path:
+    assert _DATA_DIR is not None
+    return _DATA_DIR / "shadow_p7_ab_tracker.json"
+
+
+def _shadow_p7_report_md_path() -> Path:
+    assert _DATA_DIR is not None
+    return _DATA_DIR / "route_b_vs_p7_4week_report.md"
+
+
+def _shadow_p7_report_json_path() -> Path:
+    assert _DATA_DIR is not None
+    return _DATA_DIR / "route_b_vs_p7_4week_report.json"
+
+
 def _sector_cache_path() -> Path:
     assert _DATA_DIR is not None
     return _DATA_DIR / "sector_cache.json"
@@ -425,6 +609,9 @@ def _load_config_dict() -> Dict[str, Any]:
         "cash": 0.0,
         "t2_pending_cash": 0.0,
         "trading_mode": os.getenv("INVEST_TRADING_MODE", "active_profit"),
+        "ashare_allocation_model": "ashare_e30_cv_iv_v1",
+        "ashare_shadow_model": "ashare_transaction_cost_regularized_v1",
+        "ashare_shadow_cycles": 4,
         "holdings": [],
         "watchlist": [],
     }
@@ -440,6 +627,9 @@ def _load_config_dict() -> Dict[str, Any]:
         data.setdefault("cash", 0.0)
         data.setdefault("t2_pending_cash", 0.0)
         data.setdefault("total_assets", 0.0)
+        data.setdefault("ashare_allocation_model", "ashare_e30_cv_iv_v1")
+        data.setdefault("ashare_shadow_model", "ashare_transaction_cost_regularized_v1")
+        data.setdefault("ashare_shadow_cycles", 4)
         return data
     except Exception:
         return default_cfg
@@ -554,6 +744,19 @@ def init_phone_env(
     import utils.phone_committee as pc
     pc.CACHE_DIR = _DATA_DIR / "committee_cache"
 
+    import services.ashare_allocation as alloc_svc
+    alloc_svc.STATE_PATH = _allocation_state_path()
+    alloc_svc._load_monitor_config = (  # type: ignore[assignment]
+        lambda config=None: config if config is not None else _load_config_dict()
+    )
+
+    import services.shadow_p7_tracker as shadow_svc
+    shadow_svc.SHADOW_P7_ALLOC_STATE_PATH = _shadow_p7_alloc_state_path()
+    shadow_svc.SHADOW_P7_FACTOR_STATE_PATH = _shadow_p7_factor_state_path()
+    shadow_svc.SHADOW_P7_TRACKER_PATH = _shadow_p7_tracker_path()
+    shadow_svc.REPORT_MD_PATH = _shadow_p7_report_md_path()
+    shadow_svc.REPORT_JSON_PATH = _shadow_p7_report_json_path()
+
     cfg = _load_config_dict()
     ledger = _open_ledger()
     try:
@@ -644,6 +847,92 @@ def _save_committee_results_cache(results_by_symbol: Dict[str, Dict[str, Any]]) 
         for sym, val in results_by_symbol.items()
     }
     atomic_write_json(_committee_cache_path(), serialized)
+
+
+def _update_shadow_p7_mtm_local(
+    prices: Dict[str, Dict[str, Any]],
+    holdings: List[Dict[str, Any]],
+    cash: float,
+    t2_pending: float,
+) -> None:
+    """Lightweight mark-to-market update for today's Shadow P7 curve during 3-minute price refreshes."""
+    tracker_path = _shadow_p7_tracker_path()
+    if not tracker_path.exists():
+        return
+    try:
+        from services.shadow_p7_tracker import (
+            _portfolio_equity_with_status,
+            _valuation_session,
+        )
+        from utils.market_data_provider import fetch_prices, quote_is_stale
+        from utils.safe_persistence import atomic_write_json
+
+        state = json.loads(tracker_path.read_text(encoding="utf-8"))
+        if not isinstance(state, dict) or not state.get("initialized") or state.get("invalidated_reason"):
+            return
+
+        now = datetime.now(_SHANGHAI_TZ)
+        session = _valuation_session(now)
+        mtm_prices = dict(prices)
+
+        shadow_holdings = list(state.get("shadow_holdings") or [])
+        extra_syms = [
+            str(h.get("symbol") or "").upper()
+            for h in shadow_holdings
+            if _safe_num(h.get("units")) > 0 and str(h.get("symbol") or "").upper() not in mtm_prices
+        ]
+        if extra_syms:
+            try:
+                fetched = fetch_prices(extra_syms)
+                if isinstance(fetched, dict):
+                    mtm_prices.update({str(k).upper(): v for k, v in fetched.items()})
+            except Exception:
+                pass
+
+        last_known = {
+            str(k).upper(): _safe_num(v)
+            for k, v in (state.get("last_known_prices") or {}).items()
+            if _safe_num(v) > 0
+        }
+        for sym, info in mtm_prices.items():
+            if isinstance(info, dict) and not quote_is_stale(info, now=now, require_timestamp=False):
+                px = _safe_num(info.get("price"))
+                if px > 0:
+                    last_known[str(sym).upper()] = px
+        state["last_known_prices"] = last_known
+
+        live_eq, live_missing = _portfolio_equity_with_status(
+            holdings, cash, t2_pending, mtm_prices, last_known_prices=last_known, now=now,
+        )
+        shadow_eq, shadow_missing = _portfolio_equity_with_status(
+            shadow_holdings,
+            _safe_num(state.get("shadow_cash")),
+            _safe_num(state.get("shadow_pending_cash")),
+            mtm_prices,
+            last_known_prices=last_known,
+            now=now,
+        )
+        missing_all = sorted(set(live_missing) | set(shadow_missing))
+        daily_nav = state.setdefault("daily_nav", {})
+        existing_entry = daily_nav.get(session)
+        nav_complete = len(missing_all) == 0
+        # Never overwrite an already complete session snapshot with an incomplete quote tick
+        if isinstance(existing_entry, dict) and not existing_entry.get("incomplete") and not nav_complete:
+            return
+
+        init_eq = max(1e-6, _safe_num(state.get("initial_equity"), live_eq))
+        daily_nav[session] = {
+            "live_equity": round(live_eq, 2),
+            "shadow_equity": round(shadow_eq, 2),
+            "live_return_pct": round((live_eq / init_eq - 1.0) * 100.0, 4),
+            "shadow_return_pct": round((shadow_eq / init_eq - 1.0) * 100.0, 4),
+            "incomplete": bool(existing_entry.get("incomplete", True)) if isinstance(existing_entry, dict) and not nav_complete else (not nav_complete),
+            "missing_price_symbols": missing_all,
+            "updated_at": now.isoformat(timespec="seconds"),
+        }
+        atomic_write_json(tracker_path, state)
+    except Exception as exc:
+        log.debug("Shadow P7 MTM refresh skipped: %s", exc)
 
 
 def refresh_prices_local() -> str:
@@ -770,6 +1059,10 @@ def refresh_prices_local() -> str:
             trading_mode=trading_mode,
             monitor_action_email_enabled=False,
         )
+        from services.ashare_allocation import active_model_key, shadow_model_key
+        snapshot["allocation_model"] = active_model_key(synced_cfg)
+        snapshot["shadow_model"] = shadow_model_key(synced_cfg)
+        _update_shadow_p7_mtm_local(prices, holdings, cash, t2_pending)
         atomic_write_json(_snapshot_path(), snapshot)
         return json.dumps(
             {"success": True, "snapshot": snapshot, "confirmed_alerts": confirmed_alerts},
@@ -806,7 +1099,7 @@ def _analyze_symbol_local(
     target_position_pct = stock.get("target_position_pct", stock.get("target_pct"))
     cost = _safe_num(stock.get("cost"))
     min_lot_size = int(_safe_num(stock.get("min_lot_size"), 100) or 100)
-    if symbol.startswith("688") and position_pct == 0:
+    if symbol.startswith(("688", "689")) and position_pct == 0:
         min_lot_size = max(min_lot_size, 200)
 
     current_price = _safe_num(price_info.get("price"))
@@ -1166,6 +1459,20 @@ def _analyze_symbol_local(
         decision_mode=resolved_decision_mode,
     )
 
+    gate_context = {
+        "metrics": dict(metrics or {}),
+        "regime_brief": regime_brief,
+        "entry_exit_points": entry_exit_plan.as_dict(),
+        "conditional_return_stats": (
+            vars(conditional_return_stats).copy()
+            if conditional_return_stats is not None and hasattr(conditional_return_stats, "__dict__")
+            else conditional_return_stats
+        ),
+        "quant_view": report.quant_view or "",
+        "risk_view": report.risk_view or "",
+        "cio_memo": cio_memo,
+    }
+
     elapsed = round((datetime.now() - t0).total_seconds(), 1)
     return {
         "success": True,
@@ -1192,6 +1499,7 @@ def _analyze_symbol_local(
         "entry_exit_points": entry_exit_plan.as_dict(),
         "position_exit_policy": {},
         "right_side_trend_gate": right_side_gate.as_dict(),
+        "gate_context": gate_context,
         "optimizer_review": optimizer_review,
         "decision_mode": resolved_decision_mode,
         "decision_synthesis": decision_synthesis.as_dict(),
@@ -1212,18 +1520,38 @@ def _prepare_portfolio_decisions(
     behavioral_factors: Dict[str, Dict[str, Any]],
     trading_mode: str,
     cfg: Dict[str, Any],
-) -> Dict[str, Dict[str, Any]]:
-    from services.ashare_allocation import enabled as portfolio_enabled, is_ashare, prepare_account_plan, preview_active_decision
+    histories_cache: Optional[Dict[str, Any]] = None,
+) -> tuple[Dict[str, Dict[str, Any]], Optional[Dict[str, Any]], str]:
+    from services.ashare_allocation import (
+        active_model_key,
+        enabled as portfolio_enabled,
+        is_ashare,
+        prepare_account_plan,
+        preview_active_decision,
+    )
 
     if not portfolio_enabled(cfg):
-        return {}
+        return {}, None, ""
+    primary_model = active_model_key(cfg)
     out: Dict[str, Dict[str, Any]] = {}
     state_file = _allocation_state_path()
+    real_plan: Optional[Dict[str, Any]] = None
+    history_loader = None
+    if histories_cache:
+        def _cached_loader(sym: str) -> Any:
+            key = str(sym).strip().upper()
+            cached = histories_cache.get(key)
+            if cached is not None and not getattr(cached, "empty", True):
+                return cached
+            from utils.market_data_provider import get_history_data
+            return get_history_data(key, "2y")
+        history_loader = _cached_loader
+
     try:
         summary = ledger.account_summary("real")
         account_holdings = ledger.list_holdings("real")
         trades = ledger.list_trades("real", limit=100000)
-        prepare_account_plan(
+        real_plan = prepare_account_plan(
             account="real",
             holdings=account_holdings,
             trades=trades,
@@ -1233,6 +1561,8 @@ def _prepare_portfolio_decisions(
             factors=behavioral_factors,
             trading_mode=trading_mode,
             state_path=state_file,
+            history_loader=history_loader,
+            model_key=primary_model,
         )
         for s in all_stocks:
             if is_ashare(s):
@@ -1244,14 +1574,16 @@ def _prepare_portfolio_decisions(
                     state_path=state_file,
                     ledger=ledger,
                     require_market_open=False,
+                    model_key=primary_model,
                 )
+        return out, real_plan, ""
     except Exception as exc:
         log.warning("A股组合计划暂停: %s", exc)
-    return out
+        return out, None, str(exc)
 
 
 def run_full_analysis_local() -> str:
-    """Run full desktop-equivalent monitor round locally (factors + portfolio optimizer + guards + snapshot)."""
+    """Run full desktop-equivalent monitor round locally (Route B + Shadow P7 + guards + snapshot)."""
     _require_init()
     from core.hk_spatio_temporal_factor import normalize_hk_symbol
     from jobs.market_monitor_alerts import select_optimal_actionable_alerts
@@ -1261,6 +1593,12 @@ def run_full_analysis_local() -> str:
     from jobs.market_monitor_runtime import build_holdings_list
     from jobs.market_monitor_snapshot import build_monitor_window_snapshot
     from jobs.trading_mode import DEFAULT_TRADING_MODE, normalize_trading_mode
+    from services.ashare_allocation import (
+        active_factor_model_key,
+        active_model_key,
+        enabled as portfolio_enabled,
+        shadow_model_key,
+    )
     from utils.market_data_provider import fetch_prices
     from utils.safe_persistence import atomic_write_json
 
@@ -1271,6 +1609,10 @@ def run_full_analysis_local() -> str:
         all_stocks = holdings + watchlist
         all_symbols = [str(s["symbol"]).upper() for s in all_stocks if s.get("symbol")]
         trading_mode = normalize_trading_mode(synced_cfg.get("trading_mode", DEFAULT_TRADING_MODE))
+        primary_model = active_model_key(synced_cfg)
+        factor_model = active_factor_model_key(synced_cfg)
+        shadow_model = shadow_model_key(synced_cfg)
+        use_portfolio = portfolio_enabled(synced_cfg)
 
         prices_raw = fetch_prices(all_symbols) if all_symbols else {}
         prices = {str(k).upper(): v for k, v in prices_raw.items()}
@@ -1283,8 +1625,14 @@ def run_full_analysis_local() -> str:
             if units > 0 and px > 0 and total_assets > 0:
                 s["position_pct"] = round(units * px / total_assets * 100.0, 4)
 
+        round_histories: Dict[str, Any] = {}
         try:
-            behavioral_factors = build_behavioral_factor_context(all_stocks, state_path=_behavioral_state_path())
+            behavioral_factors = build_behavioral_factor_context(
+                all_stocks,
+                state_path=_behavioral_state_path(),
+                model_key=factor_model,
+                histories_cache=round_histories,
+            )
         except Exception as exc:
             log.warning("A股行为因子横截面不可用: %s", exc)
             behavioral_factors = {}
@@ -1295,13 +1643,14 @@ def run_full_analysis_local() -> str:
             log.warning("港股时空动量横截面不可用: %s", exc)
             hk_spatio_factors = {}
 
-        portfolio_decisions = _prepare_portfolio_decisions(
+        portfolio_decisions, real_plan, portfolio_err = _prepare_portfolio_decisions(
             ledger=ledger,
             all_stocks=all_stocks,
             prices=prices,
             behavioral_factors=behavioral_factors,
             trading_mode=trading_mode,
             cfg=synced_cfg,
+            histories_cache=round_histories,
         )
 
         entry_exit_state_before = load_entry_exit_alert_state(_alert_state_path())
@@ -1348,6 +1697,13 @@ def run_full_analysis_local() -> str:
                 results_by_sym[sym] = res
             results.append(res)
 
+        real_trades_now = ledger.list_trades("real", limit=100000)
+        same_day_bought: Dict[str, float] = {}
+        for tr in real_trades_now:
+            if str(tr.get("trade_date") or "")[:10] == today_iso and str(tr.get("direction") or "").upper() == "BUY":
+                tr_sym = str(tr.get("symbol") or "").upper()
+                same_day_bought[tr_sym] = same_day_bought.get(tr_sym, 0.0) + _safe_num(tr.get("units"))
+
         actionable, suppressed_alerts = select_optimal_actionable_alerts(
             results=results,
             prices=prices,
@@ -1359,7 +1715,82 @@ def run_full_analysis_local() -> str:
             max_single_position_pct=float(synced_cfg.get("max_single_position_pct", 25.0) or 25.0),
             max_sector_position_pct=float(synced_cfg.get("max_sector_position_pct", 35.0) or 35.0),
             trading_mode=trading_mode,
+            same_day_bought_units_by_symbol=same_day_bought,
         )
+
+        # Synchronize isolated Shadow P7 tracker alongside desktop production logic
+        shadow_alert_msg: Optional[str] = None
+        now_local = datetime.now(_SHANGHAI_TZ)
+        try:
+            from services.shadow_p7_tracker import (
+                invalidate_shadow_tracker_if_model_changed,
+                load_shadow_holding_symbols,
+                run_shadow_p7_round,
+            )
+
+            invalidate_shadow_tracker_if_model_changed(
+                primary_model=primary_model if use_portfolio else "__portfolio_disabled__",
+                shadow_model=shadow_model,
+                tracker_path=_shadow_p7_tracker_path(),
+                now=now_local,
+            )
+            if use_portfolio and shadow_model and primary_model != shadow_model and not (real_plan is None and not portfolio_err):
+                real_summary_now = ledger.account_summary("real")
+                real_holdings_now = ledger.list_holdings("real")
+                shadow_prices = dict(prices)
+                shadow_held_syms = load_shadow_holding_symbols(_shadow_p7_tracker_path())
+                missing_shadow = [
+                    s for s in shadow_held_syms
+                    if s not in shadow_prices or _safe_num((shadow_prices.get(s) or {}).get("price")) <= 0
+                ]
+                if missing_shadow:
+                    try:
+                        fetched_shadow = fetch_prices(missing_shadow)
+                        if isinstance(fetched_shadow, dict):
+                            shadow_prices.update({str(k).upper(): v for k, v in fetched_shadow.items()})
+                    except Exception as exc:
+                        log.warning("补充影子P7独有持仓报价失败 %s: %s", missing_shadow, exc)
+
+                entry_gates_ = {
+                    str(r["symbol"]).upper(): r.get("right_side_trend_gate")
+                    for r in results
+                    if r and r.get("success") and r.get("right_side_trend_gate")
+                }
+                gate_contexts_ = {
+                    str(r["symbol"]).upper(): r.get("gate_context")
+                    for r in results
+                    if r and r.get("success") and isinstance(r.get("gate_context"), dict) and r.get("gate_context")
+                }
+                captured_alerts: List[str] = []
+
+                def _android_shadow_notify(title: str, body: str) -> None:
+                    captured_alerts.append(f"{title}: {body}")
+
+                run_shadow_p7_round(
+                    config=synced_cfg,
+                    prices=shadow_prices,
+                    all_stocks=all_stocks,
+                    real_holdings=real_holdings_now,
+                    real_cash=float(real_summary_now.get("cash_cny", cash) or 0.0),
+                    real_pending_cash=float(real_summary_now.get("t2_pending_cash_cny", t2_pending) or 0.0),
+                    real_trades=real_trades_now,
+                    real_actionable=actionable,
+                    real_plan=real_plan,
+                    now=now_local,
+                    tracker_path=_shadow_p7_tracker_path(),
+                    alloc_state_path=_shadow_p7_alloc_state_path(),
+                    factor_state_path=_shadow_p7_factor_state_path(),
+                    report_md_path=_shadow_p7_report_md_path(),
+                    report_json_path=_shadow_p7_report_json_path(),
+                    notify_fn=_android_shadow_notify,
+                    prefetched_histories=round_histories or None,
+                    entry_gates_by_symbol=entry_gates_,
+                    gate_contexts_by_symbol=gate_contexts_ or None,
+                )
+                if captured_alerts:
+                    shadow_alert_msg = captured_alerts[-1]
+        except Exception as exc:
+            log.warning("影子P7对照轮次跳过: %s: %s", type(exc).__name__, exc)
 
         holding_symbols = {
             str(h.get("symbol") or "").upper()
@@ -1374,7 +1805,7 @@ def run_full_analysis_local() -> str:
             state_path=_alert_state_path(),
         )
 
-        now_time = datetime.now(_SHANGHAI_TZ).strftime("%H:%M")
+        now_time = now_local.strftime("%H:%M")
         snapshot = build_monitor_window_snapshot(
             round_time=now_time,
             results=results,
@@ -1390,13 +1821,19 @@ def run_full_analysis_local() -> str:
             trading_mode=trading_mode,
             monitor_action_email_enabled=False,
         )
+        snapshot["allocation_model"] = primary_model
+        snapshot["shadow_model"] = shadow_model
         atomic_write_json(_snapshot_path(), snapshot)
         _save_committee_results_cache(results_by_sym)
 
-        return json.dumps(
-            {"success": True, "snapshot": snapshot, "confirmed_alerts": entry_exit_alerts},
-            ensure_ascii=False,
-        )
+        resp_payload: Dict[str, Any] = {
+            "success": True,
+            "snapshot": snapshot,
+            "confirmed_alerts": entry_exit_alerts,
+        }
+        if shadow_alert_msg:
+            resp_payload["shadow_alert"] = shadow_alert_msg
+        return json.dumps(resp_payload, ensure_ascii=False)
     except Exception as exc:
         log.exception("run_full_analysis_local failed: %s", exc)
         return json.dumps({"success": False, "error": f"{type(exc).__name__}: {exc}"}, ensure_ascii=False)
@@ -1419,6 +1856,7 @@ def run_single_analysis_local(
     from jobs.market_monitor_quotes import build_behavioral_factor_context, build_hk_spatio_factor_context
     from jobs.market_monitor_runtime import build_holdings_list
     from jobs.trading_mode import DEFAULT_TRADING_MODE, normalize_trading_mode
+    from services.ashare_allocation import active_factor_model_key
     from utils.market_data_provider import fetch_prices
 
     norm_sym, norm_mkt = _normalize_symbol_market(symbol, market)
@@ -1438,7 +1876,7 @@ def run_single_analysis_local(
                 "position_pct": 0.0,
                 "cost": 0.0,
                 "units": 0.0,
-                "min_lot_size": 200 if norm_sym.startswith("688") else 100,
+                "min_lot_size": 200 if norm_sym.startswith(("688", "689")) else 100,
             }
             factor_universe = [*all_stocks, stock]
         else:
@@ -1453,10 +1891,15 @@ def run_single_analysis_local(
         behavioral_factors: Dict[str, Dict[str, Any]] = {}
         behavioral_factor = None
         hk_spatio_factor = None
+        round_histories: Dict[str, Any] = {}
+        factor_model = active_factor_model_key(synced_cfg)
         if norm_mkt == "a":
             try:
                 behavioral_factors = build_behavioral_factor_context(
-                    factor_universe, state_path=_behavioral_state_path()
+                    factor_universe,
+                    state_path=_behavioral_state_path(),
+                    model_key=factor_model,
+                    histories_cache=round_histories,
                 )
                 behavioral_factor = behavioral_factors.get(norm_sym)
             except Exception as exc:
@@ -1472,13 +1915,14 @@ def run_single_analysis_local(
         trading_mode = normalize_trading_mode(synced_cfg.get("trading_mode", DEFAULT_TRADING_MODE))
         portfolio_decision = None
         if norm_mkt == "a" and any(str(s.get("symbol") or "").upper() == norm_sym for s in all_stocks):
-            all_p = _prepare_portfolio_decisions(
+            all_p, _, _ = _prepare_portfolio_decisions(
                 ledger=ledger,
                 all_stocks=all_stocks,
                 prices=prices,
                 behavioral_factors=behavioral_factors,
                 trading_mode=trading_mode,
                 cfg=synced_cfg,
+                histories_cache=round_histories,
             )
             portfolio_decision = all_p.get(norm_sym)
 
@@ -1996,12 +2440,28 @@ def import_config_local(json_str: str) -> str:
         cfg = json.loads(json_str)
         if not isinstance(cfg, dict):
             raise ValueError("配置必须是 JSON 对象")
+        cfg.setdefault("ashare_allocation_model", "ashare_e30_cv_iv_v1")
+        cfg.setdefault("ashare_shadow_model", "ashare_transaction_cost_regularized_v1")
+        cfg.setdefault("ashare_shadow_cycles", 4)
         _save_config_dict(cfg)
         ledger = _open_ledger()
         try:
             ledger.initialize_from_monitor_config(cfg, reset=True)
         finally:
             ledger.close()
+        # Reset stale allocation & shadow P7 tracking state when importing a new baseline config
+        for stale in (
+            _allocation_state_path(),
+            _behavioral_state_path(),
+            _shadow_p7_alloc_state_path(),
+            _shadow_p7_factor_state_path(),
+            _shadow_p7_tracker_path(),
+        ):
+            try:
+                if stale.exists():
+                    stale.unlink()
+            except OSError:
+                pass
         return json.dumps({"success": True, "message": "本地配置导入并同步账本成功"}, ensure_ascii=False)
     except Exception as exc:
         return json.dumps({"success": False, "error": str(exc)}, ensure_ascii=False)
@@ -2011,6 +2471,533 @@ def export_config_local() -> str:
     _require_init()
     cfg = _load_config_dict()
     return json.dumps(cfg, ensure_ascii=False, indent=2)
+
+
+def _format_actions_summary(actions: List[Dict[str, Any]], names: Dict[str, str]) -> str:
+    if not actions:
+        return "无操作"
+    parts: List[str] = []
+    for a in actions:
+        sym = str(a.get("symbol") or "").upper()
+        nm = names.get(sym, sym)
+        direction = "买入" if str(a.get("direction") or "").upper() == "BUY" else "卖出"
+        units = int(round(_safe_num(a.get("units"))))
+        parts.append(f"{nm}({sym}) {direction}{units}股")
+    return "、".join(parts)
+
+
+def get_route_b_vs_p7_comparison_local() -> str:
+    """Return Route B vs Original Production P7 daily return curve and holdings diff summary."""
+    _require_init()
+    try:
+        from services.ashare_allocation import active_model_key, is_ashare, shadow_model_key
+        from services.shadow_p7_tracker import _max_drawdown_pct
+
+        cfg = _load_config_dict()
+        primary_model = active_model_key(cfg)
+        shadow_model = shadow_model_key(cfg) or "ashare_transaction_cost_regularized_v1"
+
+        model_labels = {
+            "ashare_e30_cv_iv_v1": "路线B (E30 + CV风控 + IV-NTZ)",
+            "ashare_transaction_cost_regularized_v1": "原生产P7 (行为因子 + Top7保留)",
+            "legacy": "旧版单股模式",
+        }
+        primary_label = model_labels.get(primary_model, primary_model)
+        shadow_label = model_labels.get(shadow_model, shadow_model)
+
+        ledger = _open_ledger()
+        try:
+            synced_cfg, real_holdings_cfg, watchlist_cfg, cash, t2_pending, fallback_total = _load_real_stocks_and_summary(
+                ledger, cfg
+            )
+            real_holdings = ledger.list_holdings("real")
+            real_trades_all = ledger.list_trades("real", limit=100000)
+        finally:
+            ledger.close()
+
+        snap: Dict[str, Any] = {}
+        if _snapshot_path().exists():
+            try:
+                snap = json.loads(_snapshot_path().read_text(encoding="utf-8"))
+            except Exception:
+                snap = {}
+
+        name_map: Dict[str, str] = {}
+        market_map: Dict[str, str] = {}
+        price_map: Dict[str, float] = {}
+        change_map: Dict[str, float] = {}
+
+        for s in (real_holdings_cfg + watchlist_cfg + real_holdings):
+            sym = str(s.get("symbol") or "").upper()
+            if not sym:
+                continue
+            if s.get("name"):
+                name_map[sym] = str(s["name"])
+            if s.get("market"):
+                market_map[sym] = str(s["market"]).lower()
+            cost_val = _safe_num(s.get("cost"))
+            if cost_val > 0 and sym not in price_map:
+                price_map[sym] = cost_val
+
+        for r in (snap.get("rows") or []):
+            if not isinstance(r, dict):
+                continue
+            sym = str(r.get("symbol") or "").upper()
+            if not sym:
+                continue
+            if r.get("name"):
+                name_map[sym] = str(r["name"])
+            if r.get("market"):
+                market_map[sym] = str(r["market"]).lower()
+            p_obj = r.get("price") or {}
+            cur_px = _safe_num(p_obj.get("current"))
+            if cur_px > 0:
+                price_map[sym] = cur_px
+            change_map[sym] = _safe_num(p_obj.get("change_pct"))
+
+        tracker: Dict[str, Any] = {}
+        if _shadow_p7_tracker_path().exists():
+            try:
+                tracker = json.loads(_shadow_p7_tracker_path().read_text(encoding="utf-8"))
+            except Exception:
+                tracker = {}
+
+        for sym, px in (tracker.get("last_known_prices") or {}).items():
+            sym_u = str(sym).upper()
+            val = _safe_num(px)
+            if val > 0 and sym_u not in price_map:
+                price_map[sym_u] = val
+
+        for sh in (tracker.get("shadow_holdings") or []):
+            if not isinstance(sh, dict):
+                continue
+            sym = str(sh.get("symbol") or "").upper()
+            if sym and sh.get("name") and sym not in name_map:
+                name_map[sym] = str(sh["name"])
+            if sym and sh.get("market") and sym not in market_map:
+                market_map[sym] = str(sh["market"]).lower()
+            cb = _safe_num(sh.get("cost_basis"))
+            if sym and cb > 0 and sym not in price_map:
+                price_map[sym] = cb
+
+        # Live portfolio metrics
+        live_by_sym: Dict[str, Dict[str, Any]] = {}
+        live_mv_total = 0.0
+        for h in real_holdings:
+            sym = str(h.get("symbol") or "").upper()
+            units = _safe_num(h.get("units"))
+            if units <= 0 or not sym:
+                continue
+            px = price_map.get(sym, _safe_num(h.get("cost")))
+            mv = units * max(0.0, px)
+            live_mv_total += mv
+            live_by_sym[sym] = {
+                "symbol": sym,
+                "name": name_map.get(sym, str(h.get("name") or sym)),
+                "market": market_map.get(sym, str(h.get("market") or "a").lower()),
+                "units": units,
+                "price": px,
+                "market_value": mv,
+            }
+        live_equity = round(max(0.0, cash) + max(0.0, t2_pending) + live_mv_total, 2)
+        if live_equity <= 0:
+            live_equity = round(_safe_num(snap.get("total_assets_cny"), fallback_total), 2)
+
+        initialized = bool(tracker.get("initialized")) and not bool(tracker.get("invalidated_reason"))
+        daily_nav = tracker.get("daily_nav") or {}
+        all_dates = sorted(daily_nav.keys())
+        init_eq = _safe_num(tracker.get("initial_equity"), live_equity) if initialized else live_equity
+        if init_eq <= 0:
+            init_eq = max(live_equity, 1.0)
+
+        shadow_holdings = list(tracker.get("shadow_holdings") or []) if initialized else []
+        shadow_cash = _safe_num(tracker.get("shadow_cash"), cash) if initialized else cash
+        shadow_pending = _safe_num(tracker.get("shadow_pending_cash"), t2_pending) if initialized else t2_pending
+        shadow_by_sym: Dict[str, Dict[str, Any]] = {}
+        shadow_mv_total = 0.0
+        for sh in shadow_holdings:
+            sym = str(sh.get("symbol") or "").upper()
+            units = _safe_num(sh.get("units"))
+            if units <= 0 or not sym:
+                continue
+            px = price_map.get(sym, _safe_num(sh.get("cost_basis")))
+            mv = units * max(0.0, px)
+            shadow_mv_total += mv
+            shadow_by_sym[sym] = {
+                "symbol": sym,
+                "name": name_map.get(sym, str(sh.get("name") or sym)),
+                "market": market_map.get(sym, str(sh.get("market") or "a").lower()),
+                "units": units,
+                "price": px,
+                "market_value": mv,
+            }
+        shadow_equity = round(max(0.0, shadow_cash) + max(0.0, shadow_pending) + shadow_mv_total, 2)
+
+        # Build daily return curve
+        daily_curve: List[Dict[str, Any]] = []
+        if initialized and all_dates:
+            for d in all_dates:
+                entry = daily_nav.get(d) or {}
+                l_eq = _safe_num(entry.get("live_equity"), live_equity)
+                s_eq = _safe_num(entry.get("shadow_equity"), shadow_equity)
+                l_ret = _safe_num(entry.get("live_return_pct"), (l_eq / init_eq - 1.0) * 100.0)
+                s_ret = _safe_num(entry.get("shadow_return_pct"), (s_eq / init_eq - 1.0) * 100.0)
+                daily_curve.append({
+                    "date": str(d),
+                    "live_equity": round(l_eq, 2),
+                    "shadow_equity": round(s_eq, 2),
+                    "live_return_pct": round(l_ret, 2),
+                    "shadow_return_pct": round(s_ret, 2),
+                    "diff_pp": round(l_ret - s_ret, 2),
+                    "incomplete": bool(entry.get("incomplete", False)),
+                })
+            # Ensure at least 2 curve points from 0% baseline when tracking starts
+            if daily_curve and (
+                len(daily_curve) == 1
+                or abs(daily_curve[0]["live_return_pct"]) > 1e-4
+                or abs(daily_curve[0]["shadow_return_pct"]) > 1e-4
+            ):
+                daily_curve.insert(0, {
+                    "date": "起点",
+                    "live_equity": round(init_eq, 2),
+                    "shadow_equity": round(init_eq, 2),
+                    "live_return_pct": 0.0,
+                    "shadow_return_pct": 0.0,
+                    "diff_pp": 0.0,
+                    "incomplete": False,
+                })
+
+        if daily_curve:
+            live_end_eq = daily_curve[-1]["live_equity"]
+            shadow_end_eq = daily_curve[-1]["shadow_equity"]
+            live_ret_pct = round(daily_curve[-1]["live_return_pct"], 2)
+            shadow_ret_pct = round(daily_curve[-1]["shadow_return_pct"], 2)
+            live_dd_pct = round(_max_drawdown_pct([p["live_equity"] for p in daily_curve]), 2)
+            shadow_dd_pct = round(_max_drawdown_pct([p["shadow_equity"] for p in daily_curve]), 2)
+        else:
+            live_end_eq = live_equity
+            shadow_end_eq = shadow_equity if initialized else live_equity
+            live_ret_pct = round((live_end_eq / init_eq - 1.0) * 100.0, 2) if initialized else 0.0
+            shadow_ret_pct = round((shadow_end_eq / init_eq - 1.0) * 100.0, 2) if initialized else 0.0
+            live_dd_pct = 0.0
+            shadow_dd_pct = 0.0
+
+        ret_diff_pp = round(live_ret_pct - shadow_ret_pct, 2)
+        dd_diff_pp = round(live_dd_pct - shadow_dd_pct, 2)
+
+        # Read Route B & P7 factor states + allocation plans for detailed explanations
+        rb_factor_state: Dict[str, Any] = {}
+        if _behavioral_state_path().exists():
+            try:
+                rb_factor_state = json.loads(_behavioral_state_path().read_text(encoding="utf-8"))
+            except Exception:
+                rb_factor_state = {}
+        p7_factor_state: Dict[str, Any] = {}
+        if _shadow_p7_factor_state_path().exists():
+            try:
+                p7_factor_state = json.loads(_shadow_p7_factor_state_path().read_text(encoding="utf-8"))
+            except Exception:
+                p7_factor_state = {}
+
+        rb_alloc_plan: Dict[str, Any] = {}
+        if _allocation_state_path().exists():
+            try:
+                rb_alloc_raw = json.loads(_allocation_state_path().read_text(encoding="utf-8"))
+                rb_alloc_plan = (rb_alloc_raw.get("accounts") or {}).get("real") or {}
+            except Exception:
+                rb_alloc_plan = {}
+        p7_alloc_plan: Dict[str, Any] = {}
+        if _shadow_p7_alloc_state_path().exists():
+            try:
+                p7_alloc_raw = json.loads(_shadow_p7_alloc_state_path().read_text(encoding="utf-8"))
+                p7_alloc_plan = (p7_alloc_raw.get("accounts") or {}).get("shadow_p7") or {}
+            except Exception:
+                p7_alloc_plan = {}
+
+        rb_targets_map = rb_factor_state.get("targets") or {}
+        p7_targets_map = p7_factor_state.get("targets") or {}
+        rb_selected_syms = {s.upper() for s, t in rb_targets_map.items() if t.get("selected")}
+        p7_selected_syms = {s.upper() for s, t in p7_targets_map.items() if t.get("selected")}
+        p7_rank_map = {
+            s.upper(): int(t.get("retention_rank") or 0)
+            for s, t in p7_targets_map.items()
+            if int(t.get("retention_rank") or 0) > 0
+        }
+        rb_orders = {k.upper(): v for k, v in (rb_alloc_plan.get("orders") or {}).items()}
+        p7_orders = {k.upper(): v for k, v in (p7_alloc_plan.get("orders") or {}).items()}
+
+        route_b_targets = sorted(
+            [
+                {
+                    "symbol": s.upper(),
+                    "name": name_map.get(s.upper(), s.upper()),
+                    "selected": bool(t.get("selected")),
+                    "retention_rank": int(t.get("retention_rank") or 0),
+                    "target_weight_pct": round(_safe_num(t.get("target_weight_pct")), 1),
+                }
+                for s, t in rb_targets_map.items()
+                if t.get("selected")
+            ],
+            key=lambda x: (-x["target_weight_pct"], x["symbol"]),
+        )
+        p7_targets = sorted(
+            [
+                {
+                    "symbol": s.upper(),
+                    "name": name_map.get(s.upper(), s.upper()),
+                    "selected": bool(t.get("selected")),
+                    "retention_rank": int(t.get("retention_rank") or 0),
+                    "target_weight_pct": round(_safe_num(t.get("target_weight_pct")), 1),
+                }
+                for s, t in p7_targets_map.items()
+                if t.get("selected") or int(t.get("retention_rank") or 0) > 0
+            ],
+            key=lambda x: (
+                x["retention_rank"] if x["retention_rank"] > 0 else 99,
+                -x["target_weight_pct"],
+                x["symbol"],
+            ),
+        )
+
+        # CV exposure metadata from Route B plan
+        cv_raw = rb_alloc_plan.get("cv_exposure") or {}
+        cv_exposure = {
+            "available": bool(cv_raw),
+            "triggered": bool(cv_raw.get("triggered", False)),
+            "fallback": bool(cv_raw.get("fallback", False)),
+            "limit_pct": round(_safe_num(cv_raw.get("limit"), 0.95) * 100.0, 1) if cv_raw else 95.0,
+            "cash_reserve_floor_pct": round(_safe_num(cv_raw.get("cash_reserve_floor"), 0.05) * 100.0, 1) if cv_raw else 5.0,
+            "sigma20_pct": round(_safe_num(cv_raw.get("sigma20")) * 100.0, 2) if cv_raw.get("sigma20") is not None else 0.0,
+            "sigma252_pct": round(_safe_num(cv_raw.get("sigma252")) * 100.0, 2) if cv_raw.get("sigma252") is not None else 0.0,
+            "p80_pct": round(_safe_num(cv_raw.get("p80")) * 100.0, 2) if cv_raw.get("p80") is not None else 0.0,
+            "as_of": str(cv_raw.get("as_of") or ""),
+        }
+
+        # Holdings diff calculation
+        union_syms = sorted(set(live_by_sym.keys()) | set(shadow_by_sym.keys()))
+        holding_diffs: List[Dict[str, Any]] = []
+        denom_live = max(live_equity, 1.0)
+        denom_shadow = max(shadow_equity, 1.0)
+
+        for sym in union_syms:
+            l_info = live_by_sym.get(sym) or {}
+            s_info = shadow_by_sym.get(sym) or {}
+            l_units = round(_safe_num(l_info.get("units")), 2)
+            s_units = round(_safe_num(s_info.get("units")), 2) if initialized else l_units
+            l_mv = round(_safe_num(l_info.get("market_value")), 2)
+            s_mv = round(_safe_num(s_info.get("market_value")), 2) if initialized else l_mv
+            l_wt = round(l_mv / denom_live * 100.0, 2)
+            s_wt = round(s_mv / denom_shadow * 100.0, 2)
+            u_diff = round(l_units - s_units, 2)
+            w_diff = round(l_wt - s_wt, 2)
+            mkt = str(l_info.get("market") or s_info.get("market") or market_map.get(sym, "a")).lower()
+            nm = str(l_info.get("name") or s_info.get("name") or name_map.get(sym, sym))
+            px = round(price_map.get(sym, _safe_num(l_info.get("price"), _safe_num(s_info.get("price")))), 3)
+            chg = round(change_map.get(sym, 0.0), 2)
+
+            p7_rank = p7_rank_map.get(sym, 0)
+            in_rb = sym in rb_selected_syms
+            in_p7 = sym in p7_selected_syms
+            rb_rem = _safe_num((rb_orders.get(sym) or {}).get("remaining_units"))
+            p7_rem = _safe_num((p7_orders.get(sym) or {}).get("remaining_units"))
+
+            if not is_ashare({"symbol": sym, "market": mkt}):
+                status = "same" if abs(u_diff) < 0.01 else ("overweight_b" if u_diff > 0 else "overweight_p7")
+                status_label = "港股共享底仓"
+                explanation = "港股不参与 A 股路线B/P7 仓位模型重排，双方共用同一底仓市值（港股按 20 日时空动量因子独立评估）。"
+            elif l_units > 0 and s_units <= 0:
+                status = "only_route_b"
+                status_label = "仅路线B持有"
+                if in_rb and not in_p7:
+                    explanation = "路线B (E30) 将该股选入严格前4并配置；原生产P7本轮未入选前4且无旧仓保留。"
+                elif rb_rem < 0:
+                    explanation = f"P7 影子账本已完成自动模拟卖出；路线B 实盘仍有待卖出余单 {abs(int(round(rb_rem)))} 股（需手工确认或等待T+1）。"
+                else:
+                    explanation = "路线B 实盘已持有该标的发生仓位分化；P7 影子未建仓（可能受右侧趋势门控/现金约束拦截或换手成本抑制）。"
+            elif s_units > 0 and l_units <= 0:
+                status = "only_p7"
+                status_label = "仅P7持有"
+                if not in_rb and 5 <= p7_rank <= 7:
+                    explanation = f"P7 命中第5-7名合格老仓保留规则（当前排第 {p7_rank} 名）继续持有；路线B 执行严格前4淘汰机制，不在前4即清仓。"
+                elif not in_rb and p7_rank == 0 and p7_rem < 0:
+                    explanation = "双方均计划退出，但受 T+1/跌停或实盘已提前卖出影响，P7 影子账户暂仍持有。"
+                elif in_p7:
+                    explanation = "原生产P7 将该股保留在候选前4并完成影子买入；路线B (E30) 未将其选入前4或实盘尚未确认买入。"
+                else:
+                    explanation = "路线B 实盘已减仓或清仓，原生产P7 仍在影子账户中继续持有。"
+            elif abs(u_diff) <= 0.01 and abs(w_diff) < 0.8:
+                status = "same"
+                status_label = "双边一致"
+                if in_rb and (in_p7 or 1 <= p7_rank <= 7):
+                    explanation = "同时处于路线B严格前4与P7保留名单中，当前实际持仓股数与占比基本一致。"
+                else:
+                    explanation = "当前持仓股数一致，尚处于同一观测起点或同步调整区间。"
+            else:
+                status = "overweight_b" if (w_diff > 0 or (abs(w_diff) < 0.01 and u_diff > 0)) else "overweight_p7"
+                status_label = "路线B高配" if status == "overweight_b" else "P7高配"
+                if in_rb and not in_p7:
+                    explanation = f"路线B 入选E30前4目标配比（目标权重 {(_safe_num((rb_orders.get(sym) or {}).get('target_weight_pct'))):.1f}%）；P7仅作老仓保留或目标权重较低。"
+                elif status == "overweight_p7" and 5 <= p7_rank <= 7:
+                    explanation = f"P7 依据前7保留规则（第{p7_rank}名）维持较多仓位；路线B因严格前4机制正在削减/清仓。"
+                else:
+                    cv_note = f"（当前CV降仓限制为 {cv_exposure['limit_pct']:.1f}%）" if cv_exposure.get("triggered") else ""
+                    explanation = (
+                        f"仓位求解差异：路线B{cv_note}按 1/波动率锚定 + NTZ 追踪，占 {l_wt:.1f}%；"
+                        f"P7 按行为因子预期收益与 L1/L2 换手成本权衡，占 {s_wt:.1f}%。"
+                    )
+
+            holding_diffs.append({
+                "symbol": sym,
+                "name": nm,
+                "market": mkt,
+                "live_units": l_units,
+                "shadow_units": s_units,
+                "units_diff": u_diff,
+                "live_weight_pct": l_wt,
+                "shadow_weight_pct": s_wt,
+                "weight_diff_pp": w_diff,
+                "live_market_value": l_mv,
+                "shadow_market_value": s_mv,
+                "price": px,
+                "change_pct": chg,
+                "route_b_selected": in_rb,
+                "p7_selected": in_p7,
+                "p7_retention_rank": p7_rank,
+                "status": status,
+                "status_label": status_label,
+                "explanation": explanation,
+            })
+
+        # Sort differing holdings first, then by weight spread
+        priority_map = {"only_route_b": 0, "only_p7": 1, "overweight_b": 2, "overweight_p7": 3, "same": 4}
+        holding_diffs.sort(
+            key=lambda x: (priority_map.get(x["status"], 9), -abs(x["weight_diff_pp"]), x["symbol"])
+        )
+
+        # Build concise Chinese summary notes
+        summary_notes: List[str] = []
+        if not initialized:
+            summary_notes.append("影子 P7 对照尚未初始化（需在至少完成一轮全量分析且持有标的行情有效后自动与当前实盘同起点建账）。")
+        else:
+            direction_str = "领先" if ret_diff_pp > 0 else ("落后" if ret_diff_pp < 0 else "持平")
+            summary_notes.append(
+                f"收益表现：路线B 累计 {live_ret_pct:+.2f}% vs 原生产P7 {shadow_ret_pct:+.2f}%（路线B {direction_str} {abs(ret_diff_pp):.2f} 个百分点）。"
+            )
+        if cv_exposure["available"]:
+            if cv_exposure["triggered"]:
+                summary_notes.append(
+                    f"CV 波动率风控触发：20日篮子波动 {cv_exposure['sigma20_pct']:.2f}% ≥ P80 阈值 {cv_exposure['p80_pct']:.2f}%，"
+                    f"A股总仓位上限收缩至 {cv_exposure['limit_pct']:.1f}%（现金底线升至 {cv_exposure['cash_reserve_floor_pct']:.1f}%）。"
+                )
+            elif cv_exposure["fallback"]:
+                summary_notes.append("CV 波动率窗口尚不足252日，暂按默认 95% 风险上限 / 交易模式现金底线运行。")
+            else:
+                summary_notes.append(
+                    f"CV 波动率温和：20日波动 {cv_exposure['sigma20_pct']:.2f}% < P80 ({cv_exposure['p80_pct']:.2f}%)，维持 {cv_exposure['limit_pct']:.1f}% 满额预算。"
+                )
+
+        if rb_selected_syms and p7_selected_syms:
+            only_b_sel = sorted(rb_selected_syms - p7_selected_syms)
+            only_p7_sel = sorted(p7_selected_syms - rb_selected_syms)
+            if only_b_sel or only_p7_sel:
+                b_names = "、".join(name_map.get(s, s) for s in only_b_sel) or "无"
+                p7_names = "、".join(name_map.get(s, s) for s in only_p7_sel) or "无"
+                summary_notes.append(f"因子前四差异：路线B(E30) 独选 [{b_names}]；P7 前四独选 [{p7_names}]。")
+            else:
+                summary_notes.append("本周因子前四名单相同，但仓位分化来自「严格前4淘汰 vs 前7老仓保留」及「逆波动锚定 vs 预期收益+L2换手惩罚」。")
+
+        diff_count = sum(1 for d in holding_diffs if d["status"] != "same")
+        live_cash_ratio = (cash / max(live_equity, 1.0)) * 100.0
+        shadow_cash_ratio = (shadow_cash / max(shadow_equity, 1.0)) * 100.0
+        summary_notes.append(
+            f"当前共有 {diff_count} 只标的在持仓数量/占比上存在差异；现金占比：路线B {live_cash_ratio:.1f}% (¥{cash:,.0f}) vs P7 {shadow_cash_ratio:.1f}% (¥{shadow_cash:,.0f})。"
+        )
+
+        # Format operation diffs
+        op_diffs_raw = list(tracker.get("operation_diffs") or [])[-20:]
+        operation_diffs: List[Dict[str, Any]] = []
+        for od in reversed(op_diffs_raw):
+            l_act = od.get("live_actions") or []
+            s_act = od.get("shadow_actions") or []
+            l_sum = _format_actions_summary(l_act, name_map)
+            s_sum = _format_actions_summary(s_act, name_map)
+            l_syms = {str(a.get("symbol") or "").upper() for a in l_act}
+            s_syms = {str(a.get("symbol") or "").upper() for a in s_act}
+            if l_act and not s_act:
+                note = "仅路线B产生调仓动作（E30严格前4/CV降仓触发或P7保留老仓观望）"
+            elif s_act and not l_act:
+                note = "仅P7产生调仓动作（影子按预期收益/门控调仓，路线B实盘维持不动）"
+            elif l_syms != s_syms:
+                note = "调仓标的池出现分化（E30 与旧因子或前4/前7留存规则不同）"
+            else:
+                note = "同向调仓但执行股数不同（逆波动锚定与 CV 限额 vs 换手成本正则差异）"
+            operation_diffs.append({
+                "date": str(od.get("date") or ""),
+                "time": str(od.get("time") or ""),
+                "week": str(od.get("week") or ""),
+                "live_summary": l_sum,
+                "shadow_summary": s_sum,
+                "diff_note": note,
+            })
+
+        evaluation = tracker.get("evaluation") or {}
+        reasons = list(evaluation.get("reasons") or [])
+        if not reasons and initialized:
+            if ret_diff_pp < 0:
+                reasons.append(f"当前收益({live_ret_pct:+.2f}%)暂低于P7影子({shadow_ret_pct:+.2f}%)")
+            if live_dd_pct < shadow_dd_pct - 1.0:
+                reasons.append(f"最大回撤({live_dd_pct:.2f}%)深于P7({shadow_dd_pct:.2f}%)超过1pp")
+
+        init_cursor = int(tracker.get("initial_trade_cursor", 0))
+        live_trades_cnt = (
+            sum(1 for t in real_trades_all if int(t.get("id", 0)) > init_cursor)
+            if initialized
+            else 0
+        )
+        shadow_trades_cnt = (
+            sum(1 for t in (tracker.get("shadow_trades") or []) if t.get("source") == "shadow_p7")
+            if initialized
+            else 0
+        )
+
+        payload = {
+            "success": True,
+            "initialized": initialized,
+            "primary_model": primary_model,
+            "primary_label": primary_label,
+            "shadow_model": shadow_model,
+            "shadow_label": shadow_label,
+            "start_date": str(tracker.get("start_date") or ""),
+            "end_date": str(all_dates[-1] if all_dates else tracker.get("start_date") or ""),
+            "completed_cycles": int(tracker.get("completed_cycles", 0)) if initialized else 0,
+            "target_cycles": int(tracker.get("target_cycles", synced_cfg.get("ashare_shadow_cycles", 4)) or 4),
+            "initial_equity_cny": round(init_eq, 2),
+            "live_equity_cny": round(live_end_eq, 2),
+            "shadow_equity_cny": round(shadow_end_eq, 2),
+            "live_return_pct": live_ret_pct,
+            "shadow_return_pct": shadow_ret_pct,
+            "return_diff_pp": ret_diff_pp,
+            "live_max_dd_pct": live_dd_pct,
+            "shadow_max_dd_pct": shadow_dd_pct,
+            "dd_diff_pp": dd_diff_pp,
+            "live_cash_cny": round(cash, 2),
+            "shadow_cash_cny": round(shadow_cash, 2),
+            "live_trades": live_trades_cnt,
+            "shadow_trades": shadow_trades_cnt,
+            "below_expectation": bool(evaluation.get("below_expectation", False)) if evaluation else False,
+            "reasons": reasons,
+            "daily_curve": daily_curve,
+            "holding_diffs": holding_diffs,
+            "route_b_targets": route_b_targets,
+            "p7_targets": p7_targets,
+            "cv_exposure": cv_exposure,
+            "summary_notes": summary_notes,
+            "operation_diffs": operation_diffs,
+        }
+        return json.dumps(payload, ensure_ascii=False)
+    except Exception as exc:
+        log.exception("get_route_b_vs_p7_comparison_local failed: %s", exc)
+        return json.dumps({"success": False, "error": f"{type(exc).__name__}: {exc}"}, ensure_ascii=False)
 
 
 def clear_cache_local(retention_months: int = 2) -> str:

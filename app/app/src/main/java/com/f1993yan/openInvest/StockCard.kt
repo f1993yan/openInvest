@@ -43,8 +43,9 @@ fun BehavioralFactorTargetBar(rows: List<HoldingRow>, onSelect: (HoldingRow) -> 
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
+            val isE30 = targets.any { it.behavioral_factor?.model_key == "ashare_e30_v1" }
             Text(
-                text = "行为因子目标前四",
+                text = if (isE30) "路线B · E30目标前四" else "行为因子目标前四",
                 fontSize = 12.sp,
                 fontWeight = FontWeight.Bold,
                 color = TextPrimary

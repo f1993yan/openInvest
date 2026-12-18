@@ -73,9 +73,12 @@ tasks.register("copyPythonSources") {
                     .forEach { file ->
                         val rel = file.relativeTo(fromDir)
                         val relPath = rel.path.replace('\\', '/')
+                        val ext = file.extension.lowercase()
                         if (relPath == "market_monitor_config.json" ||
                             relPath == "crawler_settings.json" ||
-                            file.extension.lowercase() in excludedExts
+                            relPath == "ashare_allocation_state.json" ||
+                            (ext in setOf("json", "md") && (relPath.startsWith("shadow_p7_") || relPath.startsWith("route_b_vs_p7_"))) ||
+                            ext in excludedExts
                         ) {
                             return@forEach
                         }
