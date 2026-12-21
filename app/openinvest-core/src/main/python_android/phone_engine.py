@@ -1512,6 +1512,30 @@ def _analyze_symbol_local(
     }
 
 
+def _imported_plan_between_weeks(state_file, model, mode, now):
+    """Keep the desktop close visible until the next trading week opens."""
+    from services.ashare_allocation import _clock
+
+    if not state_file.exists():
+        return None
+    state = json.loads(state_file.read_text(encoding="utf-8"))
+    revision = state.get("desktop_import_revision")
+    if not revision or state.get("model") != model:
+        return None
+    plan = state.get("accounts", {}).get("real") or {}
+    if (plan.get("revision") != revision or plan.get("model") != model
+            or plan.get("account") != "real" or plan.get("trading_mode") != mode):
+        return None
+    completed, session, market_open = _clock(now)
+    week = tuple(plan.get("week", []))
+    if (not market_open and week == datetime.fromisoformat(completed).isocalendar()[:2]
+            and week != datetime.fromisoformat(session).isocalendar()[:2]
+            and now < datetime.fromisoformat(session + "T09:30:00+08:00")):
+        # plan_decision still blocks the previous week's orders as expired.
+        return plan
+    return None
+
+
 def _prepare_portfolio_decisions(
     *,
     ledger: Any,
@@ -1527,7 +1551,7 @@ def _prepare_portfolio_decisions(
         enabled as portfolio_enabled,
         is_ashare,
         prepare_account_plan,
-        preview_active_decision,
+        plan_decision,
     )
 
     if not portfolio_enabled(cfg):
@@ -1551,7 +1575,10 @@ def _prepare_portfolio_decisions(
         summary = ledger.account_summary("real")
         account_holdings = ledger.list_holdings("real")
         trades = ledger.list_trades("real", limit=100000)
-        real_plan = prepare_account_plan(
+        imported = _imported_plan_between_weeks(
+            state_file, primary_model, trading_mode, datetime.now(_SHANGHAI_TZ)
+        )
+        real_plan = imported or prepare_account_plan(
             account="real",
             holdings=account_holdings,
             trades=trades,
@@ -1567,14 +1594,16 @@ def _prepare_portfolio_decisions(
         for s in all_stocks:
             if is_ashare(s):
                 sym = str(s["symbol"]).upper()
-                out[sym] = preview_active_decision(
-                    sym,
-                    account="real",
+                # The desktop preview looks for jobs/market_monitor_config.json.
+                # Android uses the plan and ledger snapshot from this local round.
+                out[sym] = plan_decision(
+                    real_plan,
+                    symbol=sym,
                     price_info=prices.get(sym) or {},
-                    state_path=state_file,
-                    ledger=ledger,
-                    require_market_open=False,
-                    model_key=primary_model,
+                    holdings=account_holdings,
+                    trades=trades,
+                    cash=summary.get("cash_cny", 0.0),
+                    require_market_open=bool(imported),
                 )
         return out, real_plan, ""
     except Exception as exc:
@@ -2486,16 +2515,55 @@ def _format_actions_summary(actions: List[Dict[str, Any]], names: Dict[str, str]
     return "、".join(parts)
 
 
+def _comparison_orders(plan, trades, model, account, as_of):
+    """Only pair the current plan with actual fills recorded since its creation."""
+    if plan.get("model") != model or plan.get("account") != account:
+        return {}
+    if plan.get("week") != list(as_of.isocalendar()[:2]):
+        return {}
+    try:
+        started = datetime.fromisoformat(plan["created_at"])
+    except (KeyError, TypeError, ValueError):
+        return {}
+    net = {}
+    for trade in trades:
+        if account == "shadow_p7" and trade.get("source") != "shadow_p7":
+            continue
+        try:
+            if datetime.fromisoformat(trade["ts"]) < started:
+                continue
+        except (KeyError, TypeError, ValueError):
+            continue
+        symbol = str(trade.get("symbol") or "").upper()
+        side = {"BUY": 1, "SELL": -1}.get(trade.get("direction"), 0)
+        net[symbol] = net.get(symbol, 0.0) + side * _safe_num(trade.get("units"))
+    return {
+        symbol: {**order, "executed": net.get(symbol, 0.0)}
+        for symbol, order in (plan.get("orders") or {}).items()
+        if not (plan.get("exit_only") and order.get("selected"))
+    }
+
+
+def _comparison_progress(order, units):
+    if not order or order.get("cancel_reason") or order.get("target_units") is None:
+        return None
+    executed = order["executed"]
+    # An inventory correction is not a fill, even if it happens to match the target.
+    if abs(_safe_num(order.get("initial_units")) + executed - units) > 0.001:
+        return None
+    return {"target_units": order["target_units"], "executed_units": executed}
+
+
 def get_route_b_vs_p7_comparison_local() -> str:
     """Return Route B vs Original Production P7 daily return curve and holdings diff summary."""
     _require_init()
     try:
-        from services.ashare_allocation import active_model_key, is_ashare, shadow_model_key
+        from services.ashare_allocation import MODEL_KEY, ROUTE_B_MODEL_KEY, active_model_key, is_ashare, shadow_model_key
         from services.shadow_p7_tracker import _max_drawdown_pct
 
         cfg = _load_config_dict()
         primary_model = active_model_key(cfg)
-        shadow_model = shadow_model_key(cfg) or "ashare_transaction_cost_regularized_v1"
+        shadow_model = shadow_model_key(cfg)
 
         model_labels = {
             "ashare_e30_cv_iv_v1": "路线B (E30 + CV风控 + IV-NTZ)",
@@ -2504,6 +2572,28 @@ def get_route_b_vs_p7_comparison_local() -> str:
         }
         primary_label = model_labels.get(primary_model, primary_model)
         shadow_label = model_labels.get(shadow_model, shadow_model)
+
+        def waiting(message, can_start=False):
+            return json.dumps({
+                "success": True, "initialized": False, "waiting_message": message,
+                "can_start": can_start, "primary_model": primary_model, "shadow_model": shadow_model,
+                "holding_diffs": [], "operation_diffs": [], "daily_curve": [],
+            }, ensure_ascii=False)
+
+        if primary_model != ROUTE_B_MODEL_KEY or shadow_model != MODEL_KEY:
+            return waiting(f"本机主模型：{primary_label}。当前未启用路线 B 实盘与 P7 影子对照。")
+        try:
+            tracker = json.loads(_shadow_p7_tracker_path().read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            tracker = {}
+        if (not isinstance(tracker, dict) or not tracker.get("initialized")
+                or tracker.get("invalidated_reason")
+                or tracker.get("primary_model", primary_model) != primary_model
+                or tracker.get("shadow_model", shadow_model) != shadow_model
+                or not isinstance(tracker.get("shadow_holdings"), list)
+                or _safe_num(tracker.get("shadow_cash"), -1) < 0
+                or _safe_num(tracker.get("initial_equity")) <= 0):
+            return waiting("本机暂无有效的 P7 影子账本。完成全量分析后建立对照。", True)
 
         ledger = _open_ledger()
         try:
@@ -2555,13 +2645,6 @@ def get_route_b_vs_p7_comparison_local() -> str:
                 price_map[sym] = cur_px
             change_map[sym] = _safe_num(p_obj.get("change_pct"))
 
-        tracker: Dict[str, Any] = {}
-        if _shadow_p7_tracker_path().exists():
-            try:
-                tracker = json.loads(_shadow_p7_tracker_path().read_text(encoding="utf-8"))
-            except Exception:
-                tracker = {}
-
         for sym, px in (tracker.get("last_known_prices") or {}).items():
             sym_u = str(sym).upper()
             val = _safe_num(px)
@@ -2603,16 +2686,12 @@ def get_route_b_vs_p7_comparison_local() -> str:
         if live_equity <= 0:
             live_equity = round(_safe_num(snap.get("total_assets_cny"), fallback_total), 2)
 
-        initialized = bool(tracker.get("initialized")) and not bool(tracker.get("invalidated_reason"))
         daily_nav = tracker.get("daily_nav") or {}
         all_dates = sorted(daily_nav.keys())
-        init_eq = _safe_num(tracker.get("initial_equity"), live_equity) if initialized else live_equity
-        if init_eq <= 0:
-            init_eq = max(live_equity, 1.0)
-
-        shadow_holdings = list(tracker.get("shadow_holdings") or []) if initialized else []
-        shadow_cash = _safe_num(tracker.get("shadow_cash"), cash) if initialized else cash
-        shadow_pending = _safe_num(tracker.get("shadow_pending_cash"), t2_pending) if initialized else t2_pending
+        init_eq = _safe_num(tracker["initial_equity"])
+        shadow_holdings = tracker["shadow_holdings"]
+        shadow_cash = _safe_num(tracker["shadow_cash"])
+        shadow_pending = _safe_num(tracker.get("shadow_pending_cash"))
         shadow_by_sym: Dict[str, Dict[str, Any]] = {}
         shadow_mv_total = 0.0
         for sh in shadow_holdings:
@@ -2635,7 +2714,7 @@ def get_route_b_vs_p7_comparison_local() -> str:
 
         # Build daily return curve
         daily_curve: List[Dict[str, Any]] = []
-        if initialized and all_dates:
+        if all_dates:
             for d in all_dates:
                 entry = daily_nav.get(d) or {}
                 l_eq = _safe_num(entry.get("live_equity"), live_equity)
@@ -2676,9 +2755,9 @@ def get_route_b_vs_p7_comparison_local() -> str:
             shadow_dd_pct = round(_max_drawdown_pct([p["shadow_equity"] for p in daily_curve]), 2)
         else:
             live_end_eq = live_equity
-            shadow_end_eq = shadow_equity if initialized else live_equity
-            live_ret_pct = round((live_end_eq / init_eq - 1.0) * 100.0, 2) if initialized else 0.0
-            shadow_ret_pct = round((shadow_end_eq / init_eq - 1.0) * 100.0, 2) if initialized else 0.0
+            shadow_end_eq = shadow_equity
+            live_ret_pct = round((live_end_eq / init_eq - 1.0) * 100.0, 2)
+            shadow_ret_pct = round((shadow_end_eq / init_eq - 1.0) * 100.0, 2)
             live_dd_pct = 0.0
             shadow_dd_pct = 0.0
 
@@ -2714,8 +2793,10 @@ def get_route_b_vs_p7_comparison_local() -> str:
             except Exception:
                 p7_alloc_plan = {}
 
-        rb_targets_map = rb_factor_state.get("targets") or {}
-        p7_targets_map = p7_factor_state.get("targets") or {}
+        from core.ashare_behavioral_factor import E30_MODEL_KEY, LEGACY_MODEL_KEY
+
+        rb_targets_map = (rb_factor_state.get("targets") or {}) if rb_factor_state.get("model") == E30_MODEL_KEY else {}
+        p7_targets_map = (p7_factor_state.get("targets") or {}) if p7_factor_state.get("model") == LEGACY_MODEL_KEY else {}
         rb_selected_syms = {s.upper() for s, t in rb_targets_map.items() if t.get("selected")}
         p7_selected_syms = {s.upper() for s, t in p7_targets_map.items() if t.get("selected")}
         p7_rank_map = {
@@ -2723,8 +2804,11 @@ def get_route_b_vs_p7_comparison_local() -> str:
             for s, t in p7_targets_map.items()
             if int(t.get("retention_rank") or 0) > 0
         }
-        rb_orders = {k.upper(): v for k, v in (rb_alloc_plan.get("orders") or {}).items()}
-        p7_orders = {k.upper(): v for k, v in (p7_alloc_plan.get("orders") or {}).items()}
+        as_of = datetime.now(_SHANGHAI_TZ)
+        rb_orders = _comparison_orders(rb_alloc_plan, real_trades_all, primary_model, "real", as_of)
+        p7_orders = _comparison_orders(
+            p7_alloc_plan, tracker.get("shadow_trades") or [], shadow_model, "shadow_p7", as_of,
+        )
 
         route_b_targets = sorted(
             [
@@ -2760,7 +2844,7 @@ def get_route_b_vs_p7_comparison_local() -> str:
         )
 
         # CV exposure metadata from Route B plan
-        cv_raw = rb_alloc_plan.get("cv_exposure") or {}
+        cv_raw = (rb_alloc_plan.get("cv_exposure") or {}) if rb_orders else {}
         cv_exposure = {
             "available": bool(cv_raw),
             "triggered": bool(cv_raw.get("triggered", False)),
@@ -2774,7 +2858,11 @@ def get_route_b_vs_p7_comparison_local() -> str:
         }
 
         # Holdings diff calculation
-        union_syms = sorted(set(live_by_sym.keys()) | set(shadow_by_sym.keys()))
+        # Keep planned entries and completed exits visible even when both balances are zero.
+        union_syms = sorted(set(live_by_sym) | set(shadow_by_sym) | {
+            sym for orders in (rb_orders, p7_orders) for sym, order in orders.items()
+            if order.get("initial_units") or order.get("target_units") or order["executed"]
+        })
         holding_diffs: List[Dict[str, Any]] = []
         denom_live = max(live_equity, 1.0)
         denom_shadow = max(shadow_equity, 1.0)
@@ -2783,9 +2871,9 @@ def get_route_b_vs_p7_comparison_local() -> str:
             l_info = live_by_sym.get(sym) or {}
             s_info = shadow_by_sym.get(sym) or {}
             l_units = round(_safe_num(l_info.get("units")), 2)
-            s_units = round(_safe_num(s_info.get("units")), 2) if initialized else l_units
+            s_units = round(_safe_num(s_info.get("units")), 2)
             l_mv = round(_safe_num(l_info.get("market_value")), 2)
-            s_mv = round(_safe_num(s_info.get("market_value")), 2) if initialized else l_mv
+            s_mv = round(_safe_num(s_info.get("market_value")), 2)
             l_wt = round(l_mv / denom_live * 100.0, 2)
             s_wt = round(s_mv / denom_shadow * 100.0, 2)
             u_diff = round(l_units - s_units, 2)
@@ -2798,53 +2886,33 @@ def get_route_b_vs_p7_comparison_local() -> str:
             p7_rank = p7_rank_map.get(sym, 0)
             in_rb = sym in rb_selected_syms
             in_p7 = sym in p7_selected_syms
-            rb_rem = _safe_num((rb_orders.get(sym) or {}).get("remaining_units"))
-            p7_rem = _safe_num((p7_orders.get(sym) or {}).get("remaining_units"))
-
+            live_progress = _comparison_progress(rb_orders.get(sym), l_units)
+            shadow_progress = _comparison_progress(p7_orders.get(sym), s_units)
+            explanation = ""
             if not is_ashare({"symbol": sym, "market": mkt}):
-                status = "same" if abs(u_diff) < 0.01 else ("overweight_b" if u_diff > 0 else "overweight_p7")
-                status_label = "港股共享底仓"
-                explanation = "港股不参与 A 股路线B/P7 仓位模型重排，双方共用同一底仓市值（港股按 20 日时空动量因子独立评估）。"
-            elif l_units > 0 and s_units <= 0:
-                status = "only_route_b"
-                status_label = "仅路线B持有"
-                if in_rb and not in_p7:
-                    explanation = "路线B (E30) 将该股选入严格前4并配置；原生产P7本轮未入选前4且无旧仓保留。"
-                elif rb_rem < 0:
-                    explanation = f"P7 影子账本已完成自动模拟卖出；路线B 实盘仍有待卖出余单 {abs(int(round(rb_rem)))} 股（需手工确认或等待T+1）。"
-                else:
-                    explanation = "路线B 实盘已持有该标的发生仓位分化；P7 影子未建仓（可能受右侧趋势门控/现金约束拦截或换手成本抑制）。"
-            elif s_units > 0 and l_units <= 0:
-                status = "only_p7"
-                status_label = "仅P7持有"
-                if not in_rb and 5 <= p7_rank <= 7:
-                    explanation = f"P7 命中第5-7名合格老仓保留规则（当前排第 {p7_rank} 名）继续持有；路线B 执行严格前4淘汰机制，不在前4即清仓。"
-                elif not in_rb and p7_rank == 0 and p7_rem < 0:
-                    explanation = "双方均计划退出，但受 T+1/跌停或实盘已提前卖出影响，P7 影子账户暂仍持有。"
-                elif in_p7:
-                    explanation = "原生产P7 将该股保留在候选前4并完成影子买入；路线B (E30) 未将其选入前4或实盘尚未确认买入。"
-                else:
-                    explanation = "路线B 实盘已减仓或清仓，原生产P7 仍在影子账户中继续持有。"
-            elif abs(u_diff) <= 0.01 and abs(w_diff) < 0.8:
-                status = "same"
-                status_label = "双边一致"
-                if in_rb and (in_p7 or 1 <= p7_rank <= 7):
-                    explanation = "同时处于路线B严格前4与P7保留名单中，当前实际持仓股数与占比基本一致。"
-                else:
-                    explanation = "当前持仓股数一致，尚处于同一观测起点或同步调整区间。"
+                status, status_label = ("same" if not u_diff else "other"), "非 A 股"
+            elif not l_units and not s_units:
+                status, status_label = "same", "双方空仓"
+            elif not s_units:
+                status, status_label = "only_route_b", "仅路线 B 持有"
+            elif not l_units:
+                status, status_label = "only_p7", "仅 P7 持有"
+            elif not u_diff:
+                status, status_label = "same", "股数相同"
+            elif u_diff > 0:
+                status, status_label = "overweight_b", "路线 B 股数较多"
             else:
-                status = "overweight_b" if (w_diff > 0 or (abs(w_diff) < 0.01 and u_diff > 0)) else "overweight_p7"
-                status_label = "路线B高配" if status == "overweight_b" else "P7高配"
-                if in_rb and not in_p7:
-                    explanation = f"路线B 入选E30前4目标配比（目标权重 {(_safe_num((rb_orders.get(sym) or {}).get('target_weight_pct'))):.1f}%）；P7仅作老仓保留或目标权重较低。"
-                elif status == "overweight_p7" and 5 <= p7_rank <= 7:
-                    explanation = f"P7 依据前7保留规则（第{p7_rank}名）维持较多仓位；路线B因严格前4机制正在削减/清仓。"
-                else:
-                    cv_note = f"（当前CV降仓限制为 {cv_exposure['limit_pct']:.1f}%）" if cv_exposure.get("triggered") else ""
-                    explanation = (
-                        f"仓位求解差异：路线B{cv_note}按 1/波动率锚定 + NTZ 追踪，占 {l_wt:.1f}%；"
-                        f"P7 按行为因子预期收益与 L1/L2 换手成本权衡，占 {s_wt:.1f}%。"
-                    )
+                status, status_label = "overweight_p7", "P7 股数较多"
+            if live_progress:
+                target = live_progress["target_units"]
+                if target == 0 and l_units > 0:
+                    explanation = "路线 B 目标为 0 股，当前仍有持仓。"
+                elif target == 0 and live_progress["executed_units"] < 0:
+                    explanation = "路线 B 已清仓。"
+                elif target < l_units:
+                    explanation = f"路线 B 计划减至 {target:.0f} 股，尚差 {l_units - target:.0f} 股。"
+                elif target == l_units and live_progress["executed_units"] < 0:
+                    explanation = f"路线 B 已减仓，保留 {l_units:.0f} 股。"
 
             holding_diffs.append({
                 "symbol": sym,
@@ -2853,6 +2921,8 @@ def get_route_b_vs_p7_comparison_local() -> str:
                 "live_units": l_units,
                 "shadow_units": s_units,
                 "units_diff": u_diff,
+                "live_progress": live_progress,
+                "shadow_progress": shadow_progress,
                 "live_weight_pct": l_wt,
                 "shadow_weight_pct": s_wt,
                 "weight_diff_pp": w_diff,
@@ -2876,13 +2946,9 @@ def get_route_b_vs_p7_comparison_local() -> str:
 
         # Build concise Chinese summary notes
         summary_notes: List[str] = []
-        if not initialized:
-            summary_notes.append("影子 P7 对照尚未初始化（需在至少完成一轮全量分析且持有标的行情有效后自动与当前实盘同起点建账）。")
-        else:
-            direction_str = "领先" if ret_diff_pp > 0 else ("落后" if ret_diff_pp < 0 else "持平")
-            summary_notes.append(
-                f"收益表现：路线B 累计 {live_ret_pct:+.2f}% vs 原生产P7 {shadow_ret_pct:+.2f}%（路线B {direction_str} {abs(ret_diff_pp):.2f} 个百分点）。"
-            )
+        if tracker.get("desktop_imported_at"):
+            summary_notes.append(f"P7 从电脑迁入（{tracker['desktop_imported_at'][:10]}），现由本机独立模拟。路线 B 持仓以手机账本为准。")
+        summary_notes.append(f"路线 B 累计 {live_ret_pct:+.2f}%，P7 累计 {shadow_ret_pct:+.2f}%，相差 {ret_diff_pp:+.2f} 个百分点。")
         if cv_exposure["available"]:
             if cv_exposure["triggered"]:
                 summary_notes.append(
@@ -2904,7 +2970,7 @@ def get_route_b_vs_p7_comparison_local() -> str:
                 p7_names = "、".join(name_map.get(s, s) for s in only_p7_sel) or "无"
                 summary_notes.append(f"因子前四差异：路线B(E30) 独选 [{b_names}]；P7 前四独选 [{p7_names}]。")
             else:
-                summary_notes.append("本周因子前四名单相同，但仓位分化来自「严格前4淘汰 vs 前7老仓保留」及「逆波动锚定 vs 预期收益+L2换手惩罚」。")
+                summary_notes.append("本周因子前四名单相同。")
 
         diff_count = sum(1 for d in holding_diffs if d["status"] != "same")
         live_cash_ratio = (cash / max(live_equity, 1.0)) * 100.0
@@ -2942,34 +3008,26 @@ def get_route_b_vs_p7_comparison_local() -> str:
 
         evaluation = tracker.get("evaluation") or {}
         reasons = list(evaluation.get("reasons") or [])
-        if not reasons and initialized:
+        if not reasons:
             if ret_diff_pp < 0:
                 reasons.append(f"当前收益({live_ret_pct:+.2f}%)暂低于P7影子({shadow_ret_pct:+.2f}%)")
             if live_dd_pct < shadow_dd_pct - 1.0:
                 reasons.append(f"最大回撤({live_dd_pct:.2f}%)深于P7({shadow_dd_pct:.2f}%)超过1pp")
 
         init_cursor = int(tracker.get("initial_trade_cursor", 0))
-        live_trades_cnt = (
-            sum(1 for t in real_trades_all if int(t.get("id", 0)) > init_cursor)
-            if initialized
-            else 0
-        )
-        shadow_trades_cnt = (
-            sum(1 for t in (tracker.get("shadow_trades") or []) if t.get("source") == "shadow_p7")
-            if initialized
-            else 0
-        )
+        live_trades_cnt = sum(1 for t in real_trades_all if int(t.get("id", 0)) > init_cursor)
+        shadow_trades_cnt = sum(1 for t in tracker.get("shadow_trades", []) if t.get("source") == "shadow_p7")
 
         payload = {
             "success": True,
-            "initialized": initialized,
+            "initialized": True,
             "primary_model": primary_model,
             "primary_label": primary_label,
             "shadow_model": shadow_model,
             "shadow_label": shadow_label,
             "start_date": str(tracker.get("start_date") or ""),
             "end_date": str(all_dates[-1] if all_dates else tracker.get("start_date") or ""),
-            "completed_cycles": int(tracker.get("completed_cycles", 0)) if initialized else 0,
+            "completed_cycles": int(tracker.get("completed_cycles", 0)),
             "target_cycles": int(tracker.get("target_cycles", synced_cfg.get("ashare_shadow_cycles", 4)) or 4),
             "initial_equity_cny": round(init_eq, 2),
             "live_equity_cny": round(live_end_eq, 2),
