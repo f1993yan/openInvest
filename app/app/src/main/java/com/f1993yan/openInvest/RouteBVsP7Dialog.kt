@@ -76,8 +76,11 @@ fun RouteBVsP7Dialog(
         LocalEngineBridge.runFullAnalysis(context) { fullRes ->
             fullRes.onSuccess { res ->
                 res.snapshot?.let(onSnapshotUpdated)
+                loadComparison()
+            }.onFailure {
+                isLoading = false
+                errorText = it.message ?: "全量分析失败"
             }
-            loadComparison()
         }
     }
 
@@ -106,7 +109,7 @@ fun RouteBVsP7Dialog(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
+                    Row(modifier = Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
                         Icon(
                             imageVector = Icons.Default.ShowChart,
                             contentDescription = null,
@@ -122,7 +125,7 @@ fun RouteBVsP7Dialog(
                                 color = TextPrimary
                             )
                             Text(
-                                text = "E30 CV-IV 实盘 vs P7 影子对照",
+                                text = "本机账本 · P7 模拟",
                                 fontSize = 10.sp,
                                 color = TextSecondary
                             )
@@ -130,7 +133,7 @@ fun RouteBVsP7Dialog(
                     }
 
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        data?.let { d ->
+                        data?.takeIf { it.initialized }?.let { d ->
                             Box(
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(50))
@@ -160,7 +163,7 @@ fun RouteBVsP7Dialog(
                     Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                         CircularProgressIndicator(color = IndigoPrimary)
                     }
-                } else if (errorText != null && data == null) {
+                } else if (errorText != null) {
                     Box(modifier = Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
                             Text(errorText ?: "加载失败", color = AShareRiseRed, fontSize = 13.sp)
@@ -170,8 +173,22 @@ fun RouteBVsP7Dialog(
                             }
                         }
                     }
+                } else if (data?.initialized != true) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth().padding(24.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        Text("等待建立对照", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = TextPrimary)
+                        Text(data?.waiting_message.orEmpty(), fontSize = 13.sp, color = TextSecondary)
+                        if (data?.can_start == true) {
+                            Button(onClick = { triggerFullAndReload() }, enabled = !isLoading) {
+                                Text(if (isLoading) "分析中…" else "运行全量分析")
+                            }
+                        }
+                    }
                 } else {
-                    val comp = data ?: RouteBVsP7ComparisonResponse()
+                    val comp = data ?: return@Column
                     LazyColumn(
                         modifier = Modifier
                             .fillMaxSize()
@@ -212,7 +229,8 @@ fun RouteBVsP7Dialog(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Text(
-                                    text = "持仓差异与变化说明",
+                                    text = "持仓与本轮执行",
+                                    modifier = Modifier.weight(1f),
                                     fontSize = 14.sp,
                                     fontWeight = FontWeight.Bold,
                                     color = TextPrimary
@@ -254,7 +272,7 @@ fun RouteBVsP7Dialog(
                         if (opDiffs.isNotEmpty()) {
                             item {
                                 Text(
-                                    text = "近期调仓动作差异（最新 ${opDiffs.size} 条）",
+                                    text = "调仓提醒差异（非成交记录）",
                                     fontSize = 14.sp,
                                     fontWeight = FontWeight.Bold,
                                     color = TextPrimary,
@@ -773,7 +791,7 @@ private fun TargetPoolsCard(comp: RouteBVsP7ComparisonResponse) {
         border = BorderStroke(1.dp, SlateBorder)
     ) {
         Column(modifier = Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text("当前有效名单对比", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = TextPrimary)
+            Text("因子名单与参考权重", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = TextPrimary)
 
             Text("路线B 严格前4 (E30)", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = RouteBColor)
             LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -794,7 +812,7 @@ private fun TargetPoolsCard(comp: RouteBVsP7ComparisonResponse) {
                 }
             }
 
-            Text("原生产P7 合格前7 (前4新开 / 5-7保留)", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = ShadowP7Color)
+            Text("原生产 P7 · 前 4 新开 / 5–7 可保留", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = ShadowP7Color)
             LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 items(comp.p7_targets.orEmpty()) { t ->
                     val isRetention = t.retention_rank in 5..7
@@ -808,7 +826,7 @@ private fun TargetPoolsCard(comp: RouteBVsP7ComparisonResponse) {
                             .padding(horizontal = 8.dp, vertical = 4.dp)
                     ) {
                         Text(
-                            text = "$rankPrefix${t.name}${if (isRetention) "(保留)" else ""}",
+                            text = "$rankPrefix${t.name}${if (isRetention) "(可保留)" else ""}",
                             fontSize = 10.sp,
                             fontWeight = FontWeight.Bold,
                             color = fg
@@ -842,21 +860,9 @@ private fun HoldingDiffCard(item: HoldingDiffItem) {
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
                     Text(item.name, fontSize = 14.sp, fontWeight = FontWeight.Bold, color = TextPrimary)
-                    Spacer(modifier = Modifier.width(6.dp))
                     Text(item.symbol, fontSize = 11.sp, color = TextSecondary)
-                    if (item.p7_retention_rank in 5..7) {
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(4.dp))
-                                .background(Color(0xFFFEF3C7))
-                                .padding(horizontal = 5.dp, vertical = 1.dp)
-                        ) {
-                            Text("P7保留#${item.p7_retention_rank}", fontSize = 9.sp, color = Color(0xFF92400E))
-                        }
-                    }
                 }
                 Box(
                     modifier = Modifier
@@ -875,43 +881,26 @@ private fun HoldingDiffCard(item: HoldingDiffItem) {
 
             Spacer(modifier = Modifier.height(8.dp))
 
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(SlateBackground)
-                    .padding(horizontal = 10.dp, vertical = 6.dp),
-                horizontalArrangement = Arrangement.SpaceBetween
+            Column(
+                modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp))
+                    .background(SlateBackground).padding(10.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                Column {
-                    Text("路线B 实盘", fontSize = 9.sp, color = TextSecondary)
-                    Text(
-                        text = "${item.live_units.roundToInt()}股 (${String.format("%.1f", item.live_weight_pct)}%)",
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = RouteBColor
-                    )
+                HoldingMetric("", "路线 B · 本机", "P7 · 模拟", heading = true)
+                HoldingMetric("当前持仓", "${item.live_units.roundToInt()} 股", "${item.shadow_units.roundToInt()} 股")
+                HoldingMetric("持仓占比", String.format("%.1f%%", item.live_weight_pct), String.format("%.1f%%", item.shadow_weight_pct))
+                if (item.live_progress != null || item.shadow_progress != null) {
+                    HorizontalDivider(color = SlateBorder)
+                    HoldingMetric("目标持仓", targetText(item.live_progress), targetText(item.shadow_progress))
+                    HoldingMetric("已执行(净)", executedText(item.live_progress), executedText(item.shadow_progress))
                 }
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Text("持仓差异 (B-P7)", fontSize = 9.sp, color = TextSecondary)
-                    val signU = if (item.units_diff > 0) "+" else ""
-                    val signW = if (item.weight_diff_pp > 0) "+" else ""
-                    Text(
-                        text = "${signU}${item.units_diff.roundToInt()}股 / ${signW}${String.format("%.1f", item.weight_diff_pp)}pp",
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = TextPrimary
-                    )
-                }
-                Column(horizontalAlignment = Alignment.End) {
-                    Text("原生产P7", fontSize = 9.sp, color = TextSecondary)
-                    Text(
-                        text = "${item.shadow_units.roundToInt()}股 (${String.format("%.1f", item.shadow_weight_pct)}%)",
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = ShadowP7Color
-                    )
-                }
+            }
+            if (item.units_diff != 0.0) {
+                val side = if (item.units_diff > 0) "多" else "少"
+                Text(
+                    "路线 B 比 P7 ${side}持有 ${abs(item.units_diff).roundToInt()} 股",
+                    fontSize = 11.sp, color = TextSecondary, modifier = Modifier.padding(top = 8.dp)
+                )
             }
 
             if (item.explanation.isNotBlank()) {
@@ -924,6 +913,30 @@ private fun HoldingDiffCard(item: HoldingDiffItem) {
                 )
             }
         }
+    }
+}
+
+private fun targetText(progress: AllocationProgress?): String =
+    progress?.let { "${it.target_units.roundToInt()} 股" } ?: "暂无计划"
+
+private fun executedText(progress: AllocationProgress?): String {
+    val units = progress?.executed_units?.roundToInt() ?: return "暂无记录"
+    return when {
+        units > 0 -> "买入 $units 股"
+        units < 0 -> "卖出 ${-units} 股"
+        else -> "0 股"
+    }
+}
+
+@Composable
+private fun HoldingMetric(label: String, live: String, shadow: String, heading: Boolean = false) {
+    val weight = if (heading) FontWeight.Bold else FontWeight.Medium
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text(label, Modifier.weight(0.9f), fontSize = 11.sp, color = TextSecondary)
+        Text(live, Modifier.weight(1.2f), fontSize = 12.sp, fontWeight = weight,
+            color = if (heading) RouteBColor else TextPrimary)
+        Text(shadow, Modifier.weight(1.2f), fontSize = 12.sp, fontWeight = weight,
+            color = if (heading) ShadowP7Color else TextPrimary)
     }
 }
 

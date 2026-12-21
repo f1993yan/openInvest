@@ -245,6 +245,11 @@ data class DailyCurvePoint(
     val incomplete: Boolean = false
 )
 
+data class AllocationProgress(
+    val target_units: Double,
+    val executed_units: Double
+)
+
 data class HoldingDiffItem(
     val symbol: String = "",
     val name: String = "",
@@ -252,6 +257,8 @@ data class HoldingDiffItem(
     val live_units: Double = 0.0,
     val shadow_units: Double = 0.0,
     val units_diff: Double = 0.0,
+    val live_progress: AllocationProgress? = null,
+    val shadow_progress: AllocationProgress? = null,
     val live_weight_pct: Double = 0.0,
     val shadow_weight_pct: Double = 0.0,
     val weight_diff_pp: Double = 0.0,
@@ -300,6 +307,8 @@ data class RouteBVsP7ComparisonResponse(
     val success: Boolean = false,
     val error: String? = null,
     val initialized: Boolean = false,
+    val waiting_message: String = "",
+    val can_start: Boolean = false,
     val primary_model: String = "ashare_e30_cv_iv_v1",
     val primary_label: String = "路线B (E30 + CV风控 + IV-NTZ)",
     val shadow_model: String = "ashare_transaction_cost_regularized_v1",
