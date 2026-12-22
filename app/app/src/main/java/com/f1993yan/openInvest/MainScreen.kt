@@ -14,9 +14,11 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
@@ -29,7 +31,10 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
@@ -166,36 +171,53 @@ fun MainScreen(modifier: Modifier = Modifier) {
 
     var deleteConfirmSymbol by remember { mutableStateOf<String?>(null) }
     var deleteConfirmName by remember { mutableStateOf<String?>(null) }
+    var outboxSummary by remember { mutableStateOf<OutboxSummaryResponse?>(null) }
+
+    val refreshOutbox: () -> Unit = {
+        LocalEngineBridge.getPendingOutbox(context) { res ->
+            res.getOrNull()?.let { summary ->
+                outboxSummary = summary
+            }
+        }
+    }
 
     val coroutineScope = rememberCoroutineScope()
 
     LaunchedEffect(snapshot) {
+        refreshOutbox()
         while (true) {
             val pendingSymbol = MainActivity.pendingTradeSymbol
             if (pendingSymbol != null) {
-                val matchingRow = snapshot?.rows?.find { it.symbol.equals(pendingSymbol, ignoreCase = true) }
-                    ?: HoldingRow(
-                        symbol = pendingSymbol,
-                        name = pendingSymbol,
-                        market = if (pendingSymbol.length == 5) "hk" else "a",
-                        price = HoldingRowPrice(current = 0.0, prev_close = 0.0, change_pct = 0.0),
-                        units = 0.0,
-                        cost = 0.0,
-                        position_pct = 0.0,
-                        target_position_pct = 0.0,
-                        is_holding = false,
-                        min_lot_size = 100,
-                        state = "monitoring"
-                    )
-
-                activeTradeSymbol = pendingSymbol
-                activeTradeRow = matchingRow
-                activeTradeVerdict = MainActivity.pendingTradeVerdict ?: "BUY"
-                activeTradeSuggestedAlloc = MainActivity.pendingTradeSuggestedAlloc
-
+                val pendingVerdict = MainActivity.pendingTradeVerdict ?: "BUY"
+                val pendingAlloc = MainActivity.pendingTradeSuggestedAlloc
                 MainActivity.pendingTradeSymbol = null
                 MainActivity.pendingTradeVerdict = null
                 MainActivity.pendingTradeSuggestedAlloc = 0.0
+
+                val st = SyncClient.getStatus(context)
+                if (st.paired && !st.canPushWrites) {
+                    Toast.makeText(context, "当前已配对桌面端（只读镜像），请在桌面端执行交易", Toast.LENGTH_SHORT).show()
+                } else {
+                    val matchingRow = snapshot?.rows?.find { it.symbol.equals(pendingSymbol, ignoreCase = true) }
+                        ?: HoldingRow(
+                            symbol = pendingSymbol,
+                            name = pendingSymbol,
+                            market = if (pendingSymbol.length == 5) "hk" else "a",
+                            price = HoldingRowPrice(current = 0.0, prev_close = 0.0, change_pct = 0.0),
+                            units = 0.0,
+                            cost = 0.0,
+                            position_pct = 0.0,
+                            target_position_pct = 0.0,
+                            is_holding = false,
+                            min_lot_size = 100,
+                            state = "monitoring"
+                        )
+
+                    activeTradeSymbol = pendingSymbol
+                    activeTradeRow = matchingRow
+                    activeTradeVerdict = pendingVerdict
+                    activeTradeSuggestedAlloc = pendingAlloc
+                }
             }
             delay(500)
         }
@@ -232,32 +254,38 @@ fun MainScreen(modifier: Modifier = Modifier) {
 
     val refreshData: () -> Unit = {
         isLoading = true
-        LocalEngineBridge.refreshPrices(context) { priceRes ->
-            priceRes.getOrNull()?.let { res ->
-                res.snapshot?.let { snap ->
-                    snapshot = snap
-                    saveLocalFile(context, "resolved_snapshot.json", gson.toJson(snap))
+        SyncClient.syncIfEnabled(context) { syncRes ->
+            syncRes.getOrNull()?.let { outcome ->
+                if (outcome.updated && outcome.snapshot != null) {
+                    snapshot = outcome.snapshot
                 }
             }
-            // Run full local factor + portfolio optimizer + guards + snapshot calculation
-            LocalEngineBridge.runFullAnalysis(context) { fullRes ->
-                isLoading = false
-                fullRes.fold(
-                    onSuccess = { res ->
-                        res.snapshot?.let { snap ->
-                            snapshot = snap
-                            isCommitteeUpdated = true
-                            saveLocalFile(context, "resolved_snapshot.json", gson.toJson(snap))
-                        }
-                        handleConfirmedAlerts(res.confirmed_alerts.orEmpty())
-                        res.shadow_alert?.takeIf { it.isNotBlank() }?.let { alertMsg ->
-                            showNotification(context, "路线B vs P7 对照提醒", alertMsg)
-                        }
-                    },
-                    onFailure = { err ->
-                        Toast.makeText(context, "本地刷新失败: ${err.message}", Toast.LENGTH_SHORT).show()
+            LocalEngineBridge.refreshPrices(context) { priceRes ->
+                priceRes.getOrNull()?.let { res ->
+                    res.snapshot?.let { snap ->
+                        snapshot = snap
                     }
-                )
+                }
+                // Run full local factor + portfolio optimizer + guards + snapshot calculation
+                LocalEngineBridge.runFullAnalysis(context) { fullRes ->
+                    isLoading = false
+                    fullRes.fold(
+                        onSuccess = { res ->
+                            res.snapshot?.let { snap ->
+                                snapshot = snap
+                                isCommitteeUpdated = true
+                            }
+                            handleConfirmedAlerts(res.confirmed_alerts.orEmpty())
+                            res.shadow_alert?.takeIf { it.isNotBlank() }?.let { alertMsg ->
+                                showNotification(context, "路线B vs P7 对照提醒", alertMsg)
+                            }
+                        },
+                        onFailure = { err ->
+                            Toast.makeText(context, "本地刷新失败: ${err.message}", Toast.LENGTH_SHORT).show()
+                        }
+                    )
+                    refreshOutbox()
+                }
             }
         }
         if (news == null) {
@@ -291,8 +319,10 @@ fun MainScreen(modifier: Modifier = Modifier) {
     }
 
     LaunchedEffect(Unit) {
-        triggerRefreshService(context)
-        refreshData()
+        SyncClient.reconcilePairingState(context) {
+            triggerRefreshService(context)
+            refreshData()
+        }
     }
 
     DisposableEffect(Unit) {
@@ -320,6 +350,35 @@ fun MainScreen(modifier: Modifier = Modifier) {
         AutoRefreshService.registerListener(listener)
         onDispose {
             AutoRefreshService.unregisterListener(listener)
+        }
+    }
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> {
+                    val st = SyncClient.getStatus(context)
+                    if (st.paired && st.syncEnabled) {
+                        SyncClient.startRealtimeStream(context) { snap ->
+                            Handler(Looper.getMainLooper()).post {
+                                snapshot = snap
+                                refreshOutbox()
+                            }
+                        }
+                    }
+                }
+                Lifecycle.Event.ON_PAUSE -> {
+                    if (!AutoRefreshService.isRunning) {
+                        SyncClient.stopRealtimeStream()
+                    }
+                }
+                else -> {}
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
         }
     }
 
@@ -429,29 +488,38 @@ fun MainScreen(modifier: Modifier = Modifier) {
             }
 
             Row(verticalAlignment = Alignment.CenterVertically) {
-                IconButton(onClick = { showRouteBComparison = true }) {
+                IconButton(
+                    onClick = { showRouteBComparison = true },
+                    modifier = Modifier.size(36.dp)
+                ) {
                     Icon(
                         imageVector = Icons.Default.ShowChart,
                         contentDescription = "路线B与P7收益曲线及持仓差异",
                         tint = IndigoPrimary
                     )
                 }
-                IconButton(onClick = {
-                    showNews = true
-                    LocalEngineBridge.fetchNews(context) { newsRes ->
-                        newsRes.getOrNull()?.let { n ->
-                            news = n
-                            saveLocalFile(context, "news_cache.json", gson.toJson(n))
+                IconButton(
+                    onClick = {
+                        showNews = true
+                        LocalEngineBridge.fetchNews(context) { newsRes ->
+                            newsRes.getOrNull()?.let { n ->
+                                news = n
+                                saveLocalFile(context, "news_cache.json", gson.toJson(n))
+                            }
                         }
-                    }
-                }) {
+                    },
+                    modifier = Modifier.size(36.dp)
+                ) {
                     Icon(
                         imageVector = Icons.Default.Newspaper,
                         contentDescription = "本地热点新闻",
                         tint = IndigoPrimary
                     )
                 }
-                IconButton(onClick = { showSettings = true }) {
+                IconButton(
+                    onClick = { showSettings = true },
+                    modifier = Modifier.size(36.dp)
+                ) {
                     Icon(
                         imageVector = Icons.Default.Settings,
                         contentDescription = "本地设置",
@@ -517,13 +585,19 @@ fun MainScreen(modifier: Modifier = Modifier) {
                                 )
                                 if (animatedT2 > 0f) {
                                     Spacer(modifier = Modifier.height(1.dp))
+                                    val syncSt = SyncClient.getStatus(context)
+                                    val isReadonlyMirror = syncSt.paired && !syncSt.canPushWrites
                                     Text(
                                         "T+2待收: ¥${String.format("%,.2f", animatedT2.toDouble())}",
                                         fontSize = 11.sp,
                                         fontWeight = FontWeight.Medium,
                                         color = Color(0xFFF87171),
                                         modifier = Modifier.clickable {
-                                            showReleaseT2Confirm = true
+                                            if (isReadonlyMirror) {
+                                                Toast.makeText(context, "当前已配对桌面端（只读镜像），T+2 交收以桌面端为准", Toast.LENGTH_SHORT).show()
+                                            } else {
+                                                showReleaseT2Confirm = true
+                                            }
                                         }
                                     )
                                 }
@@ -567,6 +641,132 @@ fun MainScreen(modifier: Modifier = Modifier) {
                                         )
                                     )
                             )
+                        }
+                    }
+                }
+            }
+
+            // --- Phase 1B Mobile Outbox & Conflict Banner ---
+            outboxSummary?.let { box ->
+                if (box.pending_count > 0 || box.conflict_count > 0 || box.invalid_count > 0) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    val hasErr = (box.conflict_count + box.invalid_count) > 0
+                    Card(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(10.dp),
+                        colors = CardDefaults.cardColors(
+                            containerColor = if (hasErr) Color(0xFFFEF2F2) else Color(0xFFEEF2FF)
+                        ),
+                        border = BorderStroke(1.dp, if (hasErr) Color(0xFFFECACA) else Color(0xFFC7D2FE))
+                    ) {
+                        Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = buildString {
+                                        if (box.pending_count > 0) append("待推送桌面: ${box.pending_count} 条")
+                                        if (hasErr) {
+                                            if (box.pending_count > 0) append(" · ")
+                                            append("同步冲突/异常: ${box.conflict_count + box.invalid_count} 条")
+                                        }
+                                    },
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (hasErr) Color(0xFFB42318) else IndigoPrimary
+                                )
+                                if (box.pending_count > 0) {
+                                    Text(
+                                        text = "立即同步",
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = IndigoPrimary,
+                                        modifier = Modifier.clickable {
+                                            isLoading = true
+                                            SyncClient.syncNow(context, forceSnapshot = false) { res ->
+                                                refreshOutbox()
+                                                refreshData()
+                                                res.onFailure { err ->
+                                                    Toast.makeText(context, err.message ?: "同步失败", Toast.LENGTH_LONG).show()
+                                                }
+                                            }
+                                        }
+                                    )
+                                }
+                            }
+                            val bannerSyncStatus = SyncClient.getStatus(context)
+                            val errItems = box.items.filter { it.status == "CONFLICT" || it.status == "INVALID" }
+                            if (errItems.isNotEmpty()) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(max = 180.dp)
+                                        .verticalScroll(rememberScrollState())
+                                ) {
+                                    errItems.forEach { item ->
+                                        Spacer(modifier = Modifier.height(4.dp))
+                                        Text(
+                                            text = "${item.op_type} [${item.error_code}]: ${item.error_message}",
+                                            fontSize = 11.sp,
+                                            color = Color(0xFF7F1D1D)
+                                        )
+                                        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                            if (bannerSyncStatus.paired && bannerSyncStatus.canPushWrites) {
+                                                Text(
+                                                    text = "按最新账本重试",
+                                                    fontSize = 11.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = IndigoPrimary,
+                                                    modifier = Modifier.clickable {
+                                                        LocalEngineBridge.retryOutboxOp(context, item.op_id) { res ->
+                                                            res.fold(
+                                                                onSuccess = { ok ->
+                                                                    if (ok) {
+                                                                        Toast.makeText(context, "已重新加入待推送队列", Toast.LENGTH_SHORT).show()
+                                                                    } else {
+                                                                        Toast.makeText(context, "未找到可重试的记录", Toast.LENGTH_SHORT).show()
+                                                                    }
+                                                                    refreshOutbox()
+                                                                    refreshData()
+                                                                },
+                                                                onFailure = { err ->
+                                                                    Toast.makeText(context, "重试失败: ${err.message}", Toast.LENGTH_LONG).show()
+                                                                }
+                                                            )
+                                                        }
+                                                    }
+                                                )
+                                            }
+                                            Text(
+                                                text = "放弃并移除",
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = Color(0xFFB42318),
+                                                modifier = Modifier.clickable {
+                                                    LocalEngineBridge.dismissOutboxOp(context, item.op_id) { res ->
+                                                        res.fold(
+                                                            onSuccess = { ok ->
+                                                                if (ok) {
+                                                                    Toast.makeText(context, "已移除该离线操作", Toast.LENGTH_SHORT).show()
+                                                                } else {
+                                                                    Toast.makeText(context, "未找到待移除的记录", Toast.LENGTH_SHORT).show()
+                                                                }
+                                                                refreshOutbox()
+                                                                refreshData()
+                                                            },
+                                                            onFailure = { err ->
+                                                                Toast.makeText(context, "移除失败: ${err.message}", Toast.LENGTH_LONG).show()
+                                                            }
+                                                        )
+                                                    }
+                                                }
+                                            )
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -739,16 +939,24 @@ fun MainScreen(modifier: Modifier = Modifier) {
                                     confirmValueChange = { dismissValue ->
                                         when (dismissValue) {
                                             SwipeToDismissBoxValue.StartToEnd -> {
-                                                if (row.is_holding) {
+                                                val st = SyncClient.getStatus(context)
+                                                if (st.paired && !st.canPushWrites) {
+                                                    Toast.makeText(context, "当前已配对桌面端（只读镜像），请在桌面端操作", Toast.LENGTH_SHORT).show()
+                                                } else if (row.is_holding) {
                                                     activeTradeSymbol = row.symbol
                                                     activeTradeRow = row
                                                     activeTradeVerdict = "BUY"
                                                     activeTradeSuggestedAlloc = row.operation?.suggested_alloc_cny ?: 0.0
                                                 } else {
-                                                    LocalEngineBridge.deleteFromWatchlist(context, row.symbol) { res ->
+                                                    LocalEngineBridge.deleteFromWatchlist(
+                                                        context,
+                                                        row.symbol,
+                                                        opId = java.util.UUID.randomUUID().toString()
+                                                    ) { res ->
                                                         res.fold(
                                                             onSuccess = { msg ->
                                                                 Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                                                                refreshOutbox()
                                                                 refreshData()
                                                             },
                                                             onFailure = { err ->
@@ -760,16 +968,24 @@ fun MainScreen(modifier: Modifier = Modifier) {
                                                 false
                                             }
                                             SwipeToDismissBoxValue.EndToStart -> {
-                                                if (row.is_holding) {
+                                                val st = SyncClient.getStatus(context)
+                                                if (st.paired && !st.canPushWrites) {
+                                                    Toast.makeText(context, "当前已配对桌面端（只读镜像），请在桌面端操作", Toast.LENGTH_SHORT).show()
+                                                } else if (row.is_holding) {
                                                     activeTradeSymbol = row.symbol
                                                     activeTradeRow = row
                                                     activeTradeVerdict = "SELL"
                                                     activeTradeSuggestedAlloc = 0.0
                                                 } else {
-                                                    LocalEngineBridge.deleteFromWatchlist(context, row.symbol) { res ->
+                                                    LocalEngineBridge.deleteFromWatchlist(
+                                                        context,
+                                                        row.symbol,
+                                                        opId = java.util.UUID.randomUUID().toString()
+                                                    ) { res ->
                                                         res.fold(
                                                             onSuccess = { msg ->
                                                                 Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                                                                refreshOutbox()
                                                                 refreshData()
                                                             },
                                                             onFailure = { err ->
@@ -845,7 +1061,10 @@ fun MainScreen(modifier: Modifier = Modifier) {
                                             row = row,
                                             onClick = {},
                                             onLongClick = {
-                                                if (row.is_holding || row.units > 0.0) {
+                                                val st = SyncClient.getStatus(context)
+                                                if (st.paired && !st.canPushWrites) {
+                                                    Toast.makeText(context, "当前已配对桌面端（只读镜像），请在桌面端删除自选", Toast.LENGTH_SHORT).show()
+                                                } else if (row.is_holding || row.units > 0.0) {
                                                     Toast.makeText(context, "${row.name}有持仓，不能删除", Toast.LENGTH_SHORT).show()
                                                 } else {
                                                     deleteConfirmSymbol = row.symbol
@@ -961,15 +1180,14 @@ fun MainScreen(modifier: Modifier = Modifier) {
                         showReleaseT2Confirm = false
                         val currentSnap = snapshot
                         if (currentSnap != null && currentSnap.t2_pending_cash_cny > 0.0) {
-                            val originalT2 = currentSnap.t2_pending_cash_cny
-                            val originalCash = currentSnap.cash_cny
-                            displayCashTarget = originalCash + originalT2
-                            displayT2Target = 0.0
-
-                            LocalEngineBridge.correctCash(context, originalCash + originalT2, 0.0) { res ->
+                            LocalEngineBridge.releaseT2Cash(
+                                context = context,
+                                opId = java.util.UUID.randomUUID().toString()
+                            ) { res ->
                                 res.fold(
-                                    onSuccess = {
-                                        Toast.makeText(context, "本地T+2资金已释放为可用现金", Toast.LENGTH_SHORT).show()
+                                    onSuccess = { msg ->
+                                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                                        refreshOutbox()
                                         refreshData()
                                     },
                                     onFailure = { err ->
@@ -997,7 +1215,6 @@ fun MainScreen(modifier: Modifier = Modifier) {
             onSnapshotUpdated = { snap ->
                 snapshot = snap
                 isCommitteeUpdated = true
-                saveLocalFile(context, "resolved_snapshot.json", gson.toJson(snap))
             }
         )
     }
@@ -1005,7 +1222,10 @@ fun MainScreen(modifier: Modifier = Modifier) {
     if (showSettings) {
         SettingsDialog(
             onClose = { showSettings = false },
-            onRefresh = { refreshData() },
+            onRefresh = {
+                refreshOutbox()
+                refreshData()
+            },
             onSelectionTrigger = {
                 val intent = Intent(context, AutoRefreshService::class.java).apply {
                     action = AutoRefreshService.ACTION_RUN_SELECTION_NOW
@@ -1120,10 +1340,20 @@ fun MainScreen(modifier: Modifier = Modifier) {
                         val sym = deleteConfirmSymbol!!
                         deleteConfirmSymbol = null
                         deleteConfirmName = null
-                        LocalEngineBridge.deleteFromWatchlist(context, sym) { res ->
+                        val st = SyncClient.getStatus(context)
+                        if (st.paired && !st.canPushWrites) {
+                            Toast.makeText(context, "当前已配对桌面端（只读镜像），请在桌面端删除自选", Toast.LENGTH_SHORT).show()
+                            return@TextButton
+                        }
+                        LocalEngineBridge.deleteFromWatchlist(
+                            context,
+                            sym,
+                            opId = java.util.UUID.randomUUID().toString()
+                        ) { res ->
                             res.fold(
                                 onSuccess = { msg ->
                                     Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                                    refreshOutbox()
                                     refreshData()
                                 },
                                 onFailure = { err ->
@@ -1164,6 +1394,7 @@ fun MainScreen(modifier: Modifier = Modifier) {
                 activeTradeRow = null
                 activeTradeVerdict = null
                 Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                refreshOutbox()
                 refreshData()
             }
         )

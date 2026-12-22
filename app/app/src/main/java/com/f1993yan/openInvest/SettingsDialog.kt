@@ -11,6 +11,7 @@ import android.util.Log
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -34,6 +35,8 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.core.content.ContextCompat
 import com.f1993yan.openInvest.network.LocalEngineBridge
+import com.f1993yan.openInvest.network.OutboxSummaryResponse
+import com.f1993yan.openInvest.network.SyncClient
 import com.f1993yan.openInvest.ui.theme.*
 import org.json.JSONObject
 
@@ -76,6 +79,65 @@ fun SettingsDialog(
     var runningSelection by remember { mutableStateOf(false) }
     var cashStr by remember { mutableStateOf("") }
     var t2CashStr by remember { mutableStateOf("") }
+    var loadedCashVersion by remember { mutableStateOf<Int?>(null) }
+    var loadedCashServerId by remember { mutableStateOf("") }
+    var loadedCashEpoch by remember { mutableStateOf("") }
+    var cashStateLoaded by remember { mutableStateOf(false) }
+
+    var syncStatus by remember { mutableStateOf(SyncClient.getStatus(context)) }
+    var realtimeConnected by remember { mutableStateOf(syncStatus.realtimeConnected) }
+    DisposableEffect(Unit) {
+        val listener: (Boolean) -> Unit = { connected ->
+            realtimeConnected = connected
+            syncStatus = SyncClient.getStatus(context)
+        }
+        SyncClient.addRealtimeStateListener(listener)
+        onDispose {
+            SyncClient.removeRealtimeStateListener(listener)
+        }
+    }
+    var syncEnabled by remember { mutableStateOf(syncStatus.syncEnabled) }
+    var syncPrimaryUrl by remember { mutableStateOf(syncStatus.primaryUrl) }
+    var syncBackupUrl by remember { mutableStateOf(syncStatus.backupUrl) }
+    var pairingCode by remember { mutableStateOf("") }
+    var pairingInProgress by remember { mutableStateOf(false) }
+    var syncingNow by remember { mutableStateOf(false) }
+    var discoveringLan by remember { mutableStateOf(false) }
+    var outboxSummary by remember { mutableStateOf<OutboxSummaryResponse?>(null) }
+    var outboxLoaded by remember { mutableStateOf(false) }
+    var showUnpairConfirmDialog by remember { mutableStateOf(false) }
+
+    fun reloadSyncAndCash() {
+        syncStatus = SyncClient.getStatus(context)
+        LocalEngineBridge.getSyncState(context) { res ->
+            res.fold(
+                onSuccess = { st ->
+                    if (st.paired || st.desktop_account_version > 0) {
+                        cashStr = st.cash_cny.toString()
+                        t2CashStr = st.t2_pending_cash_cny.toString()
+                        loadedCashVersion = st.desktop_account_version.takeIf { it > 0 }
+                        loadedCashServerId = st.desktop_server_id
+                        loadedCashEpoch = st.desktop_ledger_epoch
+                    }
+                    cashStateLoaded = true
+                },
+                onFailure = {
+                    cashStateLoaded = false
+                }
+            )
+        }
+        LocalEngineBridge.getPendingOutbox(context) { res ->
+            res.fold(
+                onSuccess = {
+                    outboxSummary = it
+                    outboxLoaded = true
+                },
+                onFailure = {
+                    outboxLoaded = false
+                }
+            )
+        }
+    }
 
     LaunchedEffect(Unit) {
         val configStr = readLocalFile(context, "market_monitor_config.json")
@@ -94,6 +156,7 @@ fun SettingsDialog(
                 Log.e("SettingsDialog", "Failed to parse config values", e)
             }
         }
+        reloadSyncAndCash()
     }
 
     val permissionLauncher = rememberLauncherForActivityResult(
@@ -472,6 +535,7 @@ fun SettingsDialog(
                     ) {
                         Button(
                             onClick = { importConfigLauncher.launch(arrayOf("application/json", "text/*", "*/*")) },
+                            enabled = !syncStatus.paired,
                             colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF10B981)),
                             shape = RoundedCornerShape(10.dp),
                             modifier = Modifier
@@ -538,8 +602,17 @@ fun SettingsDialog(
                                 return@Button
                             }
                             savingCash = true
-                            LocalEngineBridge.correctCash(context, cashVal, t2Val) { res ->
+                            LocalEngineBridge.correctCash(
+                                context = context,
+                                cash = cashVal,
+                                t2PendingCash = t2Val,
+                                opId = java.util.UUID.randomUUID().toString(),
+                                baseAccountVersion = loadedCashVersion,
+                                expectedServerId = loadedCashServerId,
+                                expectedLedgerEpoch = loadedCashEpoch
+                            ) { res ->
                                 savingCash = false
+                                reloadSyncAndCash()
                                 res.fold(
                                     onSuccess = { msg ->
                                         Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
@@ -551,19 +624,426 @@ fun SettingsDialog(
                                 )
                             }
                         },
-                        enabled = !savingCash,
+                        enabled = !savingCash && (
+                            !syncStatus.paired || (
+                                syncStatus.canPushWrites &&
+                                    cashStateLoaded &&
+                                    loadedCashVersion != null &&
+                                    loadedCashServerId.isNotBlank() &&
+                                    loadedCashEpoch.isNotBlank()
+                            )
+                        ),
                         colors = ButtonDefaults.buttonColors(containerColor = IndigoPrimary),
                         shape = RoundedCornerShape(10.dp),
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text(if (savingCash) "正在更新..." else "确认修正本地资金", color = Color.White, fontWeight = FontWeight.Bold)
+                        Text(
+                            when {
+                                syncStatus.paired && !syncStatus.canPushWrites -> "已配对只读镜像（请在桌面端修改资金）"
+                                syncStatus.canPushWrites -> if (savingCash) "正在推送..." else "提交修正到桌面账本 (Outbox)"
+                                savingCash -> "正在更新..."
+                                else -> "确认修正本地资金"
+                            },
+                            color = Color.White,
+                            fontWeight = FontWeight.Bold
+                        )
                     }
 
                     Spacer(modifier = Modifier.height(14.dp))
                     HorizontalDivider(color = SlateBorder, thickness = 1.dp)
                     Spacer(modifier = Modifier.height(14.dp))
 
-                    // --- 7. Local Cache Cleanup ---
+                    // --- 7. Desktop Ledger Direct Sync (Phase 1A/1B Outbox) ---
+                    Text("桌面端直连同步 (权威账本 · Outbox 双向)", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = IndigoPrimary)
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        if (syncStatus.paired) {
+                            val roleLabel = if (syncStatus.canPushWrites) "双向同步 (mobile_sync)" else "只读镜像 (${syncStatus.deviceRole})"
+                            val wsLabel = if (realtimeConnected) "实时推送已连接" else "轮询待机"
+                            "已配对 [$roleLabel · $wsLabel] · seq=${syncStatus.lastSyncedSeq} · epoch=${syncStatus.ledgerEpoch.take(8)}" +
+                                if (syncStatus.lastSyncAt.isNotBlank()) "\n上次同步: ${syncStatus.lastSyncAt}" else ""
+                        } else {
+                            "未配对桌面端。局域网优先，可选配置 Tailscale 备用地址，断网仍保持纯本地计算。"
+                        },
+                        fontSize = 11.sp,
+                        color = if (syncStatus.paired) Color(0xFF067647) else TextSecondary
+                    )
+                    if (syncStatus.paired) {
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(Color(0xFFF8FAFC))
+                                .border(0.5.dp, SlateBorder, RoundedCornerShape(8.dp))
+                                .padding(horizontal = 10.dp, vertical = 7.dp)
+                        ) {
+                            val pathLabel = syncStatus.activePathKind.ifBlank { "未连接" }
+                            val epLabel = syncStatus.activeEndpoint.ifBlank { "-" }
+                            val srvLabel = syncStatus.serverId.take(8).ifBlank { "-" }
+                            val mirLabel = syncStatus.strategyMirrorHash.take(8).ifBlank { "-" }
+                            Text(
+                                text = "链路: $pathLabel · $epLabel\n设备: ${syncStatus.deviceId} · 桌面: $srvLabel · 策略哈希: $mirLabel",
+                                fontSize = 10.sp,
+                                lineHeight = 14.sp,
+                                color = TextSecondary
+                            )
+                        }
+                    }
+                    if (syncStatus.lastError.isNotBlank()) {
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text("最近状态: ${syncStatus.lastError}", fontSize = 11.sp, color = Color(0xFFB42318))
+                    }
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("启用桌面账本自动同步", fontSize = 12.sp, color = TextPrimary)
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            TextButton(
+                                onClick = {
+                                    discoveringLan = true
+                                    SyncClient.discoverLanSyncServers(context) { found ->
+                                        discoveringLan = false
+                                        if (found.isNotEmpty()) {
+                                            syncPrimaryUrl = found.first()
+                                            Toast.makeText(context, "发现桌面端: ${found.first()}", Toast.LENGTH_SHORT).show()
+                                        } else {
+                                            Toast.makeText(context, "未扫描到局域网桌面同步服务", Toast.LENGTH_SHORT).show()
+                                        }
+                                    }
+                                },
+                                enabled = !discoveringLan,
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                            ) {
+                                Text(
+                                    if (discoveringLan) "扫描中..." else "扫描局域网",
+                                    fontSize = 11.sp,
+                                    color = IndigoPrimary
+                                )
+                            }
+                            Switch(
+                                checked = syncEnabled,
+                                onCheckedChange = { checked ->
+                                    syncEnabled = checked
+                                    SyncClient.saveEndpoints(context, syncPrimaryUrl, syncBackupUrl, checked)
+                                    if (checked) {
+                                        SyncClient.startRealtimeStream(context)
+                                    } else {
+                                        SyncClient.stopRealtimeStream()
+                                    }
+                                    syncStatus = SyncClient.getStatus(context)
+                                }
+                            )
+                        }
+                    }
+                    OutlinedTextField(
+                        value = syncPrimaryUrl,
+                        onValueChange = { syncPrimaryUrl = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        label = { Text("局域网主地址 (如 http://192.168.1.100:8766)") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(10.dp),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = IndigoPrimary,
+                            focusedLabelColor = IndigoPrimary,
+                            focusedTextColor = TextPrimary,
+                            unfocusedTextColor = TextPrimary
+                        )
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    OutlinedTextField(
+                        value = syncBackupUrl,
+                        onValueChange = { syncBackupUrl = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        label = { Text("Tailscale 备用地址 (可选，如 http://100.x.x.x:8766)") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(10.dp),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = IndigoPrimary,
+                            focusedLabelColor = IndigoPrimary,
+                            focusedTextColor = TextPrimary,
+                            unfocusedTextColor = TextPrimary
+                        )
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        OutlinedTextField(
+                            value = pairingCode,
+                            onValueChange = { pairingCode = it.take(12) },
+                            modifier = Modifier.weight(1f),
+                            label = { Text("6位配对码") },
+                            singleLine = true,
+                            shape = RoundedCornerShape(10.dp),
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedBorderColor = IndigoPrimary,
+                                focusedLabelColor = IndigoPrimary,
+                                focusedTextColor = TextPrimary,
+                                unfocusedTextColor = TextPrimary
+                            )
+                        )
+                        Button(
+                            onClick = {
+                                pairingInProgress = true
+                                SyncClient.pairWithDesktop(
+                                    context = context,
+                                    primaryUrl = syncPrimaryUrl,
+                                    backupUrl = syncBackupUrl,
+                                    pairingCode = pairingCode
+                                ) { res ->
+                                    pairingInProgress = false
+                                    syncStatus = SyncClient.getStatus(context)
+                                    res.fold(
+                                        onSuccess = { outcome ->
+                                            pairingCode = ""
+                                            syncEnabled = true
+                                            SyncClient.startRealtimeStream(context)
+                                            reloadSyncAndCash()
+                                            Toast.makeText(context, outcome.message, Toast.LENGTH_LONG).show()
+                                            onRefresh()
+                                        },
+                                        onFailure = { err ->
+                                            Toast.makeText(context, err.message ?: "配对失败", Toast.LENGTH_LONG).show()
+                                        }
+                                    )
+                                }
+                            },
+                            enabled = !syncStatus.paired && !pairingInProgress && !syncingNow,
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF067647)),
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Text(if (pairingInProgress) "配对中..." else "配对并同步", color = Color.White, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                    if (syncStatus.paired) {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Button(
+                                onClick = {
+                                    SyncClient.saveEndpoints(context, syncPrimaryUrl, syncBackupUrl, syncEnabled)
+                                    syncingNow = true
+                                    SyncClient.syncNow(context, forceSnapshot = false) { res ->
+                                        syncingNow = false
+                                        reloadSyncAndCash()
+                                        res.fold(
+                                            onSuccess = { outcome ->
+                                                Toast.makeText(context, outcome.message, Toast.LENGTH_SHORT).show()
+                                                if (outcome.updated) {
+                                                    onRefresh()
+                                                }
+                                            },
+                                            onFailure = { err ->
+                                                Toast.makeText(context, err.message ?: "同步失败", Toast.LENGTH_LONG).show()
+                                            }
+                                        )
+                                    }
+                                },
+                                enabled = !syncingNow && !pairingInProgress,
+                                colors = ButtonDefaults.buttonColors(containerColor = IndigoPrimary),
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text(if (syncingNow) "同步中..." else "立即同步桌面账本", color = Color.White, fontWeight = FontWeight.Bold)
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    LocalEngineBridge.getPendingOutbox(context) { qRes ->
+                                        qRes.fold(
+                                            onSuccess = { liveBox ->
+                                                outboxSummary = liveBox
+                                                outboxLoaded = true
+                                                val liveCount = liveBox.items.count {
+                                                    it.status in setOf("PENDING", "SENDING", "CONFLICT", "INVALID")
+                                                }
+                                                if (liveCount > 0) {
+                                                    showUnpairConfirmDialog = true
+                                                } else {
+                                                    SyncClient.unpair(context, purgeOutbox = true) { res ->
+                                                        reloadSyncAndCash()
+                                                        res.fold(
+                                                            onSuccess = {
+                                                                Toast.makeText(context, "已解除桌面端配对", Toast.LENGTH_SHORT).show()
+                                                                onRefresh()
+                                                            },
+                                                            onFailure = { err ->
+                                                                Toast.makeText(context, "解除配对失败: ${err.message}", Toast.LENGTH_LONG).show()
+                                                            }
+                                                        )
+                                                    }
+                                                }
+                                            },
+                                            onFailure = {
+                                                outboxLoaded = false
+                                                showUnpairConfirmDialog = true
+                                            }
+                                        )
+                                    }
+                                },
+                                shape = RoundedCornerShape(10.dp)
+                            ) {
+                                Text("解除配对", color = Color(0xFFB42318))
+                            }
+                        }
+
+                        outboxSummary?.let { box ->
+                            val unacked = box.items.filter { it.status in setOf("PENDING", "SENDING", "CONFLICT", "INVALID") }
+                            if (unacked.isNotEmpty()) {
+                                Spacer(modifier = Modifier.height(8.dp))
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(Color(0xFFF8FAFC))
+                                        .border(1.dp, SlateBorder, RoundedCornerShape(10.dp))
+                                        .padding(10.dp)
+                                ) {
+                                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        Text(
+                                            text = "本地 Outbox 队列：待推送 ${box.pending_count} · 冲突 ${box.conflict_count} · 异常 ${box.invalid_count}",
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = TextPrimary
+                                        )
+                                        unacked.forEach { item ->
+                                            Column(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .clip(RoundedCornerShape(8.dp))
+                                                    .background(Color.White)
+                                                    .border(0.5.dp, SlateBorder, RoundedCornerShape(8.dp))
+                                                    .padding(8.dp)
+                                            ) {
+                                                Text(
+                                                    text = "${item.op_type} [${item.status}${if (item.error_code.isNotBlank()) ":${item.error_code}" else ""}] (v${item.base_account_version})",
+                                                    fontSize = 11.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = if (item.status == "PENDING" || item.status == "SENDING") IndigoPrimary else Color(0xFFB42318)
+                                                )
+                                                if (item.error_message.isNotBlank()) {
+                                                    Text(item.error_message, fontSize = 10.sp, color = TextSecondary)
+                                                }
+                                                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                                    if ((item.status == "CONFLICT" || item.status == "INVALID") && syncStatus.paired && syncStatus.canPushWrites) {
+                                                        Text(
+                                                            text = "按最新账本重试",
+                                                            fontSize = 11.sp,
+                                                            fontWeight = FontWeight.SemiBold,
+                                                            color = IndigoPrimary,
+                                                            modifier = Modifier.clickable {
+                                                                LocalEngineBridge.retryOutboxOp(context, item.op_id) { res ->
+                                                                    res.fold(
+                                                                        onSuccess = { ok ->
+                                                                            if (ok) {
+                                                                                Toast.makeText(context, "已重新加入待推送队列", Toast.LENGTH_SHORT).show()
+                                                                            } else {
+                                                                                Toast.makeText(context, "未找到可重试的记录", Toast.LENGTH_SHORT).show()
+                                                                            }
+                                                                            reloadSyncAndCash()
+                                                                            onRefresh()
+                                                                        },
+                                                                        onFailure = { err ->
+                                                                            Toast.makeText(context, "重试失败: ${err.message}", Toast.LENGTH_LONG).show()
+                                                                        }
+                                                                    )
+                                                                }
+                                                            }
+                                                        )
+                                                    }
+                                                    Text(
+                                                        text = "放弃并移除",
+                                                        fontSize = 11.sp,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        color = Color(0xFFB42318),
+                                                        modifier = Modifier.clickable {
+                                                            LocalEngineBridge.dismissOutboxOp(context, item.op_id) { res ->
+                                                                res.fold(
+                                                                    onSuccess = { ok ->
+                                                                        if (ok) {
+                                                                            Toast.makeText(context, "已移除该离线操作", Toast.LENGTH_SHORT).show()
+                                                                        } else {
+                                                                            Toast.makeText(context, "未找到待移除的记录", Toast.LENGTH_SHORT).show()
+                                                                        }
+                                                                        reloadSyncAndCash()
+                                                                        onRefresh()
+                                                                    },
+                                                                    onFailure = { err ->
+                                                                        Toast.makeText(context, "移除失败: ${err.message}", Toast.LENGTH_LONG).show()
+                                                                    }
+                                                                )
+                                                            }
+                                                        }
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (showUnpairConfirmDialog) {
+                        val unconfirmedCount = outboxSummary?.items?.count {
+                            it.status in setOf("PENDING", "SENDING", "CONFLICT", "INVALID")
+                        } ?: 0
+                        AlertDialog(
+                            onDismissRequest = { showUnpairConfirmDialog = false },
+                            title = { Text("确认解除配对", fontWeight = FontWeight.Bold, fontSize = 16.sp) },
+                            text = {
+                                Text(
+                                    if (!outboxLoaded) {
+                                        "无法读取本地 Outbox 队列状态，解除配对可能会清空未确认的离线操作。确定继续？"
+                                    } else {
+                                        "尚有 $unconfirmedCount 条未确认离线操作，解除配对将清空本地待推送队列，确定继续？"
+                                    }
+                                )
+                            },
+                            confirmButton = {
+                                TextButton(
+                                    onClick = {
+                                        showUnpairConfirmDialog = false
+                                        SyncClient.unpair(context, purgeOutbox = true) { res ->
+                                            reloadSyncAndCash()
+                                            res.fold(
+                                                onSuccess = {
+                                                    Toast.makeText(context, "已解除桌面端配对", Toast.LENGTH_SHORT).show()
+                                                    onRefresh()
+                                                },
+                                                onFailure = { err ->
+                                                    Toast.makeText(context, "解除配对失败: ${err.message}", Toast.LENGTH_LONG).show()
+                                                }
+                                            )
+                                        }
+                                    }
+                                ) {
+                                    Text("确认清空并解绑", color = Color(0xFFB42318), fontWeight = FontWeight.Bold)
+                                }
+                            },
+                            dismissButton = {
+                                TextButton(onClick = { showUnpairConfirmDialog = false }) {
+                                    Text("取消")
+                                }
+                            }
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(14.dp))
+                    HorizontalDivider(color = SlateBorder, thickness = 1.dp)
+                    Spacer(modifier = Modifier.height(14.dp))
+
+                    // --- 8. Local Cache Cleanup ---
                     OutlinedTextField(
                         value = retentionLimit,
                         onValueChange = { retentionLimit = it },
@@ -641,21 +1121,19 @@ fun SettingsDialog(
                             if (configStr != null) {
                                 try {
                                     val json = JSONObject(configStr)
-                                    val modeObj = JSONObject().apply {
-                                        put("mode", normalizedTradingMode)
-                                        put("label", tradingModeLabel(normalizedTradingMode))
-                                    }
-                                    json.put("trading_mode", modeObj)
+                                    json.put("trading_mode", normalizedTradingMode)
                                     saveLocalFile(context, "market_monitor_config.json", json.toString(2))
                                 } catch (e: Exception) {
                                     Log.e("SettingsDialog", "Failed to update config file with trading mode", e)
                                 }
                             }
 
-                            LocalEngineBridge.ensureInitialized(context, force = true)
-                            triggerRefreshService(context)
+                            SyncClient.saveEndpoints(context, syncPrimaryUrl, syncBackupUrl, syncEnabled)
+                            LocalEngineBridge.reinitialize(context) {
+                                triggerRefreshService(context)
+                                onRefresh()
+                            }
                             Toast.makeText(context, "本地设置已保存", Toast.LENGTH_SHORT).show()
-                            onRefresh()
                             onClose()
                         }
                     ) {

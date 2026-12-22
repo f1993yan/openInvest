@@ -98,18 +98,21 @@ fun TradeExecutionDialog(
                                 return@Button
                             }
                             executing = true
+                            val opId = java.util.UUID.randomUUID().toString()
                             LocalEngineBridge.executeTrade(
                                 context = context,
                                 symbol = row.symbol,
                                 direction = direction,
                                 units = units,
                                 price = price,
-                                note = "android_local_exec"
+                                note = "android_local_exec",
+                                market = row.market,
+                                opId = opId
                             ) { res ->
                                 executing = false
                                 res.fold(
-                                    onSuccess = {
-                                        onDone("本地记账成功: ${row.name} $direction ${units.toInt()}股 @ $price")
+                                    onSuccess = { msg ->
+                                        onDone(msg)
                                     },
                                     onFailure = { err ->
                                         onDone("记账失败: ${err.message}")

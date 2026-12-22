@@ -15,14 +15,18 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
+import android.widget.Toast
 import androidx.compose.ui.platform.LocalContext
 import com.f1993yan.openInvest.network.LocalEngineBridge
 import com.f1993yan.openInvest.network.SelectionStock
+import com.f1993yan.openInvest.network.SyncClient
 
 @Composable
 fun SelectionStockDialog(stock: SelectionStock, onClose: () -> Unit, onWatchlistAdded: (String) -> Unit) {
     val context = LocalContext.current
     var addingToWatchlist by remember { mutableStateOf(false) }
+    val syncStatus = remember { SyncClient.getStatus(context) }
+    val canWriteWatchlist = !syncStatus.paired || syncStatus.canPushWrites
 
     Dialog(onDismissRequest = onClose) {
         Card(
@@ -146,17 +150,34 @@ fun SelectionStockDialog(stock: SelectionStock, onClose: () -> Unit, onWatchlist
                                 context = context,
                                 symbol = stock.symbol,
                                 name = stock.name ?: stock.symbol,
-                                sector = stock.sector ?: ""
+                                sector = stock.sector ?: "",
+                                opId = java.util.UUID.randomUUID().toString()
                             ) { res ->
                                 addingToWatchlist = false
-                                val msg = res.getOrDefault("已加入关注列表")
-                                onWatchlistAdded(msg)
-                                onClose()
+                                res.fold(
+                                    onSuccess = { msg ->
+                                        onWatchlistAdded(msg)
+                                        onClose()
+                                    },
+                                    onFailure = { err ->
+                                        Toast.makeText(
+                                            context,
+                                            err.message ?: "加入关注失败",
+                                            Toast.LENGTH_LONG
+                                        ).show()
+                                    }
+                                )
                             }
                         },
-                        enabled = !addingToWatchlist
+                        enabled = !addingToWatchlist && canWriteWatchlist
                     ) {
-                        Text(if (addingToWatchlist) "添加中..." else "加入关注列表")
+                        Text(
+                            when {
+                                !canWriteWatchlist -> "只读镜像禁写"
+                                addingToWatchlist -> "添加中..."
+                                else -> "加入关注列表"
+                            }
+                        )
                     }
                 }
             }
