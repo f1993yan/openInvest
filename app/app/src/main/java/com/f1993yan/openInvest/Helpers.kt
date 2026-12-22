@@ -157,8 +157,13 @@ fun readTextFromUri(context: Context, uri: Uri): String? {
 
 fun saveLocalFile(context: Context, filename: String, content: String) {
     try {
-        context.openFileOutput(filename, Context.MODE_PRIVATE).use {
-            it.write(content.toByteArray(Charsets.UTF_8))
+        val target = java.io.File(context.filesDir, filename)
+        target.parentFile?.mkdirs()
+        val tmp = java.io.File(context.filesDir, "$filename.tmp")
+        tmp.writeText(content, Charsets.UTF_8)
+        if (!tmp.renameTo(target)) {
+            Log.e("MainActivity", "Atomic rename failed for local file $filename; preserving existing file")
+            tmp.delete()
         }
     } catch (e: Exception) {
         Log.e("MainActivity", "Failed to save local file $filename", e)

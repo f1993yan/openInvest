@@ -14,6 +14,7 @@ import com.f1993yan.openInvest.network.ConfirmedAlert
 import com.f1993yan.openInvest.network.DailySelectionResponse
 import com.f1993yan.openInvest.network.LocalEngineBridge
 import com.f1993yan.openInvest.network.SnapshotResponse
+import com.f1993yan.openInvest.network.SyncClient
 import com.f1993yan.openInvest.network.WeekendNewsResponse
 import com.google.gson.Gson
 import kotlinx.coroutines.*
@@ -136,6 +137,12 @@ class AutoRefreshService : Service() {
         DynamicIslandManager.showMonitoring(this)
         startPriceLoop()
         startSelectionScheduleLoop()
+        val syncSt = SyncClient.getStatus(this)
+        if (syncSt.paired && syncSt.syncEnabled) {
+            SyncClient.startRealtimeStream(applicationContext) { snap ->
+                notifySnapshotUpdated(snap)
+            }
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -147,6 +154,12 @@ class AutoRefreshService : Service() {
         }
         if (selectionScheduleJob == null || selectionScheduleJob?.isActive != true) {
             startSelectionScheduleLoop()
+        }
+        val syncSt = SyncClient.getStatus(this)
+        if (syncSt.paired && syncSt.syncEnabled) {
+            SyncClient.startRealtimeStream(applicationContext) { snap ->
+                notifySnapshotUpdated(snap)
+            }
         }
 
         when (action) {
@@ -168,6 +181,7 @@ class AutoRefreshService : Service() {
         isRunning = false
         priceRefreshJob?.cancel()
         selectionScheduleJob?.cancel()
+        SyncClient.stopRealtimeStream()
         DynamicIslandManager.hide()
         stopForeground(STOP_FOREGROUND_REMOVE)
         serviceJob.cancel()
@@ -273,31 +287,38 @@ class AutoRefreshService : Service() {
         isPriceRefreshing = true
         refreshCycleCount += 1
         val cycleIndex = refreshCycleCount
-        LocalEngineBridge.refreshPrices(this) { result ->
-            isPriceRefreshing = false
-            result.fold(
-                onSuccess = { refreshRes ->
-                    val snap = refreshRes.snapshot
-                    if (snap != null) {
-                        saveLocalFile(this, "resolved_snapshot.json", gson.toJson(snap))
-                        notifySnapshotUpdated(snap)
-                    }
-                    val nowDt = ZonedDateTime.now(SHANGHAI_ZONE)
-                    val nowLabel = nowDt.format(TIME_FMT)
-                    updateForegroundNotification("行情已更新 $nowLabel · 每3分钟刷新 · 12:00/15:00选股")
-                    handleConfirmedAlerts(refreshRes.confirmed_alerts.orEmpty())
-                    Log.d(TAG, "3-minute local price refresh completed at $nowLabel (cycle=$cycleIndex)")
-
-                    // Every 5th 3-minute cycle (~15 min) during A-share trading hours,
-                    // update Route B allocation plan and isolated Shadow P7 tracker.
-                    if (cycleIndex % 5 == 0 && isAShareTradingHours(nowDt) && !isFullAnalysisRunning) {
-                        executePeriodicFullAnalysis()
-                    }
-                },
-                onFailure = { err ->
-                    Log.w(TAG, "Local price refresh failed: ${err.message}")
+        SyncClient.syncIfEnabled(this) { syncRes ->
+            syncRes.getOrNull()?.let { outcome ->
+                val syncedSnap = outcome.snapshot
+                if (outcome.updated && syncedSnap != null) {
+                    notifySnapshotUpdated(syncedSnap)
                 }
-            )
+            }
+            LocalEngineBridge.refreshPrices(this) { result ->
+                isPriceRefreshing = false
+                result.fold(
+                    onSuccess = { refreshRes ->
+                        val snap = refreshRes.snapshot
+                        if (snap != null) {
+                            notifySnapshotUpdated(snap)
+                        }
+                        val nowDt = ZonedDateTime.now(SHANGHAI_ZONE)
+                        val nowLabel = nowDt.format(TIME_FMT)
+                        updateForegroundNotification("行情已更新 $nowLabel · 每3分钟刷新 · 12:00/15:00选股")
+                        handleConfirmedAlerts(refreshRes.confirmed_alerts.orEmpty())
+                        Log.d(TAG, "3-minute local price refresh completed at $nowLabel (cycle=$cycleIndex)")
+
+                        // Every 5th 3-minute cycle (~15 min) during A-share trading hours,
+                        // update Route B allocation plan and isolated Shadow P7 tracker.
+                        if (cycleIndex % 5 == 0 && isAShareTradingHours(nowDt) && !isFullAnalysisRunning) {
+                            executePeriodicFullAnalysis()
+                        }
+                    },
+                    onFailure = { err ->
+                        Log.w(TAG, "Local price refresh failed: ${err.message}")
+                    }
+                )
+            }
         }
     }
 
@@ -309,7 +330,6 @@ class AutoRefreshService : Service() {
             result.fold(
                 onSuccess = { res ->
                     res.snapshot?.let { snap ->
-                        saveLocalFile(this, "resolved_snapshot.json", gson.toJson(snap))
                         notifySnapshotUpdated(snap)
                     }
                     handleConfirmedAlerts(res.confirmed_alerts.orEmpty())

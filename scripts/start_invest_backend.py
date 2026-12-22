@@ -18,6 +18,7 @@ LOG_DIR_DEFAULT = ROOT / "logs"
 MONITOR_LOG_DIR = ROOT / "data" / "market_monitor"
 PROCESS_PATTERNS = (
     "backend.server:app",
+    "backend.sync_server:app",
     "jobs.market_monitor",
     "scheduler.runner",
     "jobs.weekend_news_crawl",
@@ -36,6 +37,9 @@ class LaunchConfig:
     log_dir: Path
     restart_existing: bool
     start_backend: bool
+    start_sync: bool
+    sync_host: str
+    sync_port: int
     start_window: bool
     window_poll_ms: int
 
@@ -101,6 +105,9 @@ def build_config(args: argparse.Namespace) -> LaunchConfig:
         log_dir=log_dir.resolve(),
         restart_existing=env_bool("OPENINVEST_RESTART_EXISTING", not args.no_restart),
         start_backend=env_bool("OPENINVEST_START_BACKEND", args.with_backend),
+        start_sync=env_bool("OPENINVEST_SYNC_ENABLED", args.with_sync),
+        sync_host=os.getenv("OPENINVEST_SYNC_HOST") or args.sync_host,
+        sync_port=env_int("OPENINVEST_SYNC_PORT", args.sync_port),
         start_window=env_bool("OPENINVEST_START_WINDOW", not args.no_window),
         window_poll_ms=env_int("OPENINVEST_WINDOW_POLL_MS", args.window_poll_ms),
     )
@@ -322,8 +329,29 @@ def launch(config: LaunchConfig) -> None:
         config.log_dir / "scheduler.log",
         config.log_dir / "scheduler.err.log",
     )
+    sync_proc: subprocess.Popen[bytes] | None = None
+    if config.start_sync:
+        sync_proc = popen_python_hidden(
+            config,
+            "mobile sync server",
+            "uvicorn",
+            config.log_dir / "sync_server.log",
+            config.log_dir / "sync_server.err.log",
+            extra_args=("backend.sync_server:app", "--host", config.sync_host, "--port", str(config.sync_port)),
+        )
+
     if config.start_window:
         launch_window(config)
+
+    if sync_proc is not None:
+        check_host = "127.0.0.1" if config.sync_host in {"0.0.0.0", "::"} else config.sync_host
+        if wait_for_port(check_host, config.sync_port):
+            print(f"Mobile sync server ready on {config.sync_host}:{config.sync_port}")
+        else:
+            print(
+                f"Mobile sync server started but port {config.sync_port} was not ready yet. "
+                f"Check {config.log_dir / 'sync_server.err.log'}."
+            )
 
     if backend is not None:
         if wait_for_port(config.host, config.port):
@@ -347,6 +375,9 @@ def parse_args(argv: Iterable[str]) -> argparse.Namespace:
     parser.add_argument("--log-dir", type=Path, default=None)
     parser.add_argument("--no-restart", action="store_true", help="Skip killing existing OpenInvest processes on startup")
     parser.add_argument("--with-backend", action="store_true", help="Start the optional HTTP backend on INVEST_BACKEND_PORT")
+    parser.add_argument("--with-sync", action="store_true", help="Start the dedicated mobile LAN/Tailscale sync server")
+    parser.add_argument("--sync-host", default="0.0.0.0")
+    parser.add_argument("--sync-port", type=int, default=8766)
     parser.add_argument("--no-window", action="store_true")
     parser.add_argument("--window-poll-ms", type=int, default=1000)
     return parser.parse_args(list(argv))

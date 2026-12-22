@@ -75,6 +75,8 @@ app.add_middleware(
 @app.middleware("http")
 async def require_optional_api_token(request: Request, call_next):
     """Protect every non-health route when INVEST_API_TOKEN is configured."""
+    if request.url.path.startswith("/api/sync/"):
+        return await call_next(request)
     expected = str(_os.getenv("INVEST_API_TOKEN") or "").strip()
     if not expected or request.url.path == "/api/health" or request.method == "OPTIONS":
         return await call_next(request)
@@ -1957,6 +1959,10 @@ async def startup_event():
 # ==========================================
 # 启动入口
 # ==========================================
+
+from backend.sync_server import router as _sync_router  # noqa: E402
+app.include_router(_sync_router)
+
 
 if __name__ == "__main__":
     import uvicorn

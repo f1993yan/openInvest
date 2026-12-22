@@ -54,6 +54,7 @@ fun RouteBVsP7Dialog(
     onSnapshotUpdated: (SnapshotResponse) -> Unit = {}
 ) {
     val context = LocalContext.current
+    val syncStatus = remember { SyncClient.getStatus(context) }
     var data by remember { mutableStateOf<RouteBVsP7ComparisonResponse?>(null) }
     var isLoading by remember { mutableStateOf(true) }
     var errorText by remember { mutableStateOf<String?>(null) }
@@ -67,6 +68,22 @@ fun RouteBVsP7Dialog(
                 onSuccess = { parsed -> data = parsed },
                 onFailure = { err -> errorText = err.message ?: "读取失败" }
             )
+        }
+    }
+
+    fun refreshFromDesktopOrLocal() {
+        val st = SyncClient.getStatus(context)
+        if (st.paired) {
+            isLoading = true
+            errorText = null
+            SyncClient.syncNow(context, forceSnapshot = false) { res ->
+                res.onSuccess { outcome ->
+                    outcome.snapshot?.let(onSnapshotUpdated)
+                }
+                loadComparison()
+            }
+        } else {
+            loadComparison()
         }
     }
 
@@ -125,9 +142,13 @@ fun RouteBVsP7Dialog(
                                 color = TextPrimary
                             )
                             Text(
-                                text = "本机账本 · P7 模拟",
+                                text = if (syncStatus.paired || data?.authoritative_source == "desktop_mirror") {
+                                    "桌面权威镜像 · 只读同步"
+                                } else {
+                                    "本机账本 · P7 模拟"
+                                },
                                 fontSize = 10.sp,
-                                color = TextSecondary
+                                color = if (syncStatus.paired || data?.authoritative_source == "desktop_mirror") Color(0xFF067647) else TextSecondary
                             )
                         }
                     }
@@ -148,7 +169,7 @@ fun RouteBVsP7Dialog(
                                 )
                             }
                         }
-                        IconButton(onClick = { loadComparison() }, enabled = !isLoading) {
+                        IconButton(onClick = { refreshFromDesktopOrLocal() }, enabled = !isLoading) {
                             Icon(Icons.Default.Refresh, contentDescription = "刷新", tint = TextSecondary)
                         }
                         IconButton(onClick = onClose) {

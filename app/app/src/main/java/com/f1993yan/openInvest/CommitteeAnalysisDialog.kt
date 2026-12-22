@@ -1,6 +1,7 @@
 package com.f1993yan.openInvest
 
 import android.content.Context
+import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -39,6 +40,8 @@ fun CommitteeAnalysisDialog(
     holdingsJson: String
 ) {
     val context = LocalContext.current
+    val syncStatus = remember { SyncClient.getStatus(context) }
+    val canPushWrites = !syncStatus.paired || syncStatus.canPushWrites
 
     var statusLog by remember(symbol) { mutableStateOf("正在本地获取最新行情并计算分析...") }
     var taskStatus by remember(symbol) { mutableStateOf<CommitteeStatusResponse?>(null) }
@@ -240,15 +243,31 @@ fun CommitteeAnalysisDialog(
                                         symbol = r.symbol,
                                         name = r.name,
                                         sector = r.sector ?: "",
-                                        market = r.market
+                                        market = r.market,
+                                        opId = java.util.UUID.randomUUID().toString()
                                     ) { res ->
                                         addingWatchlist = false
-                                        onWatchlistAdded(res.getOrDefault("已加入关注列表"))
+                                        res.fold(
+                                            onSuccess = { msg -> onWatchlistAdded(msg) },
+                                            onFailure = { err ->
+                                                Toast.makeText(
+                                                    context,
+                                                    err.message ?: "加入关注失败",
+                                                    Toast.LENGTH_LONG
+                                                ).show()
+                                            }
+                                        )
                                     }
                                 },
-                                enabled = !addingWatchlist
+                                enabled = !addingWatchlist && canPushWrites
                             ) {
-                                Text(if (addingWatchlist) "添加中..." else "加入关注")
+                                Text(
+                                    when {
+                                        !canPushWrites -> "只读禁加"
+                                        addingWatchlist -> "添加中..."
+                                        else -> "加入关注"
+                                    }
+                                )
                             }
                         }
 
@@ -338,13 +357,18 @@ fun CommitteeAnalysisDialog(
                                             tradeVerdict = if (quickVerdict in listOf("BUY", "ACCUMULATE", "SELL", "TRIM")) quickVerdict else "BUY"
                                             showTradeDialog = true
                                         },
+                                        enabled = canPushWrites,
                                         modifier = Modifier.weight(1f),
                                         colors = ButtonDefaults.buttonColors(
                                             containerColor = if (quickVerdict in listOf("SELL", "TRIM")) Color(0xFFB42318) else Color(0xFF2F80ED)
                                         )
                                     ) {
                                         Text(
-                                            text = if (quickVerdict in listOf("BUY", "ACCUMULATE", "SELL", "TRIM")) "直接记账 ($quickVerdict)" else "记账买入",
+                                            text = when {
+                                                !canPushWrites -> "只读镜像禁交易"
+                                                quickVerdict in listOf("BUY", "ACCUMULATE", "SELL", "TRIM") -> "直接记账 ($quickVerdict)"
+                                                else -> "记账买入"
+                                            },
                                             fontSize = 12.sp,
                                             fontWeight = FontWeight.Bold
                                         )
@@ -352,10 +376,16 @@ fun CommitteeAnalysisDialog(
 
                                     OutlinedButton(
                                         onClick = { showUpdateHoldingDialog = true },
+                                        enabled = !syncStatus.paired,
                                         modifier = Modifier.weight(1f),
                                         border = BorderStroke(1.dp, Color(0xFF9AA9BB))
                                     ) {
-                                        Text("修正持仓", fontSize = 12.sp, color = Color(0xFF475467), fontWeight = FontWeight.Bold)
+                                        Text(
+                                            if (syncStatus.paired) "配对禁直接改仓" else "修正持仓",
+                                            fontSize = 12.sp,
+                                            color = if (syncStatus.paired) Color(0xFF98A2B3) else Color(0xFF475467),
+                                            fontWeight = FontWeight.Bold
+                                        )
                                     }
                                 }
                             }

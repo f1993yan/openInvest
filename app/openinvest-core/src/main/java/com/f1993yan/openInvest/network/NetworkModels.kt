@@ -338,7 +338,9 @@ data class RouteBVsP7ComparisonResponse(
     val p7_targets: List<ModelTargetItem>? = null,
     val cv_exposure: CvExposureInfo? = null,
     val summary_notes: List<String>? = null,
-    val operation_diffs: List<OperationDiffItem>? = null
+    val operation_diffs: List<OperationDiffItem>? = null,
+    val authoritative_source: String? = null,
+    val strategy_mirror_at: String? = null
 )
 
 data class SymbolSearchItem(
@@ -369,4 +371,71 @@ data class CommitteeStatusResponse(
 data class ConfigResponse(
     val ok: Boolean,
     val message: String
+)
+
+data class LocalSyncStateResponse(
+    val success: Boolean = false,
+    val error: String? = null,
+    val paired: Boolean = false,
+    val device_role: String = "mobile_readonly",
+    val desktop_server_id: String = "",
+    val desktop_ledger_epoch: String = "",
+    val last_synced_seq: Long = 0L,
+    val desktop_account_version: Int = 0,
+    val last_synced_at: String = "",
+    val cash_cny: Double = 0.0,
+    val t2_pending_cash_cny: Double = 0.0,
+    val holdings_count: Int = 0,
+    val watchlist_count: Int = 0,
+    val pending_outbox_count: Int = 0,
+    val conflict_outbox_count: Int = 0,
+    val strategy_mirror_hash: String = "",
+    val strategy_mirror_at: String = ""
+)
+
+data class LocalSyncApplyResponse(
+    val success: Boolean = false,
+    val error: String? = null,
+    val needs_full_snapshot: Boolean = false,
+    val applied_count: Int = 0,
+    val last_synced_seq: Long = 0L,
+    val account_version: Int = 0,
+    val ledger_epoch: String = "",
+    val has_more: Boolean = false,
+    val snapshot: SnapshotResponse? = null
+)
+
+data class OutboxOpItem(
+    val op_id: String = "",
+    val device_seq: Long = 0L,
+    val op_type: String = "",
+    val base_account_version: Int = 1,
+    val server_id: String = "",
+    val ledger_epoch: String = "",
+    val payload: Map<String, Any>? = null,
+    val status: String = "PENDING",
+    val error_code: String = "",
+    val error_message: String = "",
+    val retry_count: Int = 0,
+    val created_at: String = "",
+    val updated_at: String = ""
+)
+
+data class OutboxSummaryResponse(
+    val success: Boolean = false,
+    val error: String? = null,
+    val ledger_epoch: String = "",
+    val device_role: String = "mobile_readonly",
+    val pending_count: Int = 0,
+    val conflict_count: Int = 0,
+    val invalid_count: Int = 0,
+    val items: List<OutboxOpItem> = emptyList()
+)
+
+data class OutboxMarkResultResponse(
+    val success: Boolean = false,
+    val error: String? = null,
+    val acked: Int = 0,
+    val conflicts: Int = 0,
+    val invalid: Int = 0
 )

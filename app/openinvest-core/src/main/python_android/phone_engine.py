@@ -641,11 +641,48 @@ def _save_config_dict(cfg: Dict[str, Any]) -> None:
     atomic_write_json(_config_path(), cfg)
 
 
+def _ensure_mobile_outbox_table(conn: Any) -> None:
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS mobile_outbox (
+               op_id TEXT PRIMARY KEY,
+               device_seq INTEGER NOT NULL,
+               op_type TEXT NOT NULL,
+               base_account_version INTEGER NOT NULL,
+               server_id TEXT NOT NULL DEFAULT '',
+               ledger_epoch TEXT NOT NULL,
+               payload_json TEXT NOT NULL,
+               request_hash TEXT NOT NULL,
+               status TEXT NOT NULL DEFAULT 'PENDING',
+               error_code TEXT,
+               error_message TEXT,
+               server_seq INTEGER,
+               server_trade_id INTEGER,
+               retry_count INTEGER NOT NULL DEFAULT 0,
+               created_at TEXT NOT NULL,
+               updated_at TEXT NOT NULL
+           )"""
+    )
+    cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(mobile_outbox)").fetchall()}
+    if "server_id" not in cols:
+        conn.execute("ALTER TABLE mobile_outbox ADD COLUMN server_id TEXT NOT NULL DEFAULT ''")
+    # P0-E: Immediately quarantine any migrated PENDING/SENDING rows missing desktop identity
+    conn.execute(
+        """UPDATE mobile_outbox
+           SET status = 'CONFLICT',
+               error_code = 'EPOCH_MISMATCH',
+               error_message = '检测到旧版本迁移且缺少桌面端来源的待推送记录，请核对最新账本后决定是否放弃'
+           WHERE status IN ('PENDING', 'SENDING')
+             AND (COALESCE(TRIM(server_id), '') = '' OR COALESCE(TRIM(ledger_epoch), '') = '')"""
+    )
+    conn.commit()
+
+
 def _open_ledger():
     from db.account_ledger import AccountLedger
 
     assert _DATA_DIR is not None
     ledger = AccountLedger(db_path=str(_DATA_DIR / "accounts.db"))
+    _ensure_mobile_outbox_table(ledger.conn)
     # Bind sync_to_config_and_snapshot so any ledger mutation updates Android's _DATA_DIR files
     def _android_sync() -> None:
         try:
@@ -746,8 +783,13 @@ def init_phone_env(
 
     import services.ashare_allocation as alloc_svc
     alloc_svc.STATE_PATH = _allocation_state_path()
+    if not hasattr(alloc_svc, "_orig_load_monitor_config_for_phone"):
+        alloc_svc._orig_load_monitor_config_for_phone = alloc_svc._load_monitor_config  # type: ignore[attr-defined]
+    orig_alloc_loader = alloc_svc._orig_load_monitor_config_for_phone  # type: ignore[attr-defined]
     alloc_svc._load_monitor_config = (  # type: ignore[assignment]
-        lambda config=None: config if config is not None else _load_config_dict()
+        lambda config=None, _orig=orig_alloc_loader: config
+        if config is not None
+        else (_load_config_dict() if _DATA_DIR is not None else _orig(None))
     )
 
     import services.shadow_p7_tracker as shadow_svc
@@ -760,7 +802,8 @@ def init_phone_env(
     cfg = _load_config_dict()
     ledger = _open_ledger()
     try:
-        ledger.ensure_initialized(cfg)
+        if not _is_paired_mirror(ledger):
+            ledger.ensure_initialized(cfg)
     finally:
         ledger.close()
 
@@ -779,11 +822,152 @@ def _load_sector_mapping() -> Dict[str, str]:
     return load_sector_cache_mapping(_sector_cache_path())
 
 
+def _is_paired_mirror(ledger: Any) -> bool:
+    row = ledger.conn.execute(
+        "SELECT value FROM sync_metadata WHERE key = 'desktop_server_id'"
+    ).fetchone()
+    return bool(row and str(row["value"] or "").strip())
+
+
+def _write_mode_or_raise(ledger: Any) -> str:
+    """Return 'standalone' or 'outbox' when paired with mobile_sync; raise if paired readonly."""
+    if not _is_paired_mirror(ledger):
+        return "standalone"
+    role_row = ledger.conn.execute(
+        "SELECT value FROM sync_metadata WHERE key = 'desktop_device_role'"
+    ).fetchone()
+    role = str(role_row["value"] if role_row else "mobile_readonly").strip().lower()
+    if role in {"mobile_sync", "mobile_rw"}:
+        return "outbox"
+    raise PermissionError(
+        "当前已配对桌面端（只读镜像），请在桌面端操作，或先在设置中解除配对。"
+    )
+
+
+def _require_local_write_allowed(ledger: Any) -> None:
+    if _is_paired_mirror(ledger):
+        raise PermissionError(
+            "配对模式下禁止直接覆盖本地持仓或重置配置，请通过交易记账或桌面端操作。"
+        )
+
+
+def _enqueue_mobile_outbox_op(
+    ledger: Any,
+    *,
+    op_type: str,
+    payload: Dict[str, Any],
+    op_id: str = "",
+    expected_base_version: Optional[int] = None,
+    expected_server_id: str = "",
+    expected_ledger_epoch: str = "",
+) -> Dict[str, Any]:
+    import hashlib
+    import uuid
+
+    op_id_clean = str(op_id or "").strip() or uuid.uuid4().hex
+    now_str = datetime.now(_SHANGHAI_TZ).isoformat(timespec="seconds")
+    payload_str = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+    req_hash = hashlib.sha256(
+        json.dumps({"op_type": op_type, "payload": payload}, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    ).hexdigest()
+
+    with ledger._lock:
+        ledger.conn.execute("BEGIN IMMEDIATE")
+        try:
+            cur = ledger.conn.cursor()
+            kv = _read_sync_kv(ledger.conn)
+            server_id = kv.get("desktop_server_id", "").strip()
+            ledger_epoch = kv.get("desktop_ledger_epoch", "").strip()
+            acct_row = cur.execute(
+                "SELECT version FROM accounts WHERE account = 'real'"
+            ).fetchone()
+            cur_mirror_ver = int(kv.get("desktop_account_version") or (acct_row["version"] if acct_row else 1) or 1)
+            # P1-7: Validate CORRECT_CASH identity & version BEFORE duplicate op_id resolution
+            if op_type == "CORRECT_CASH":
+                if (
+                    expected_base_version is None
+                    or int(expected_base_version) <= 0
+                    or not str(expected_server_id or "").strip()
+                    or not str(expected_ledger_epoch or "").strip()
+                    or not server_id
+                    or not ledger_epoch
+                ):
+                    raise ValueError("缺少有效的桌面账本身份或版本号，请刷新设置页核对最新资金后再提交")
+                if (
+                    str(expected_server_id).strip() != server_id
+                    or str(expected_ledger_epoch).strip() != ledger_epoch
+                    or int(expected_base_version) != cur_mirror_ver
+                ):
+                    raise ValueError(
+                        f"桌面账本版本或世代已变更 (v{cur_mirror_ver} / {ledger_epoch[:8]})，请刷新界面核对最新资金后再提交"
+                    )
+                base_ver = int(expected_base_version)
+            elif expected_base_version is not None and int(expected_base_version) > 0:
+                if int(expected_base_version) != cur_mirror_ver:
+                    raise ValueError(
+                        f"账户版本已变更 ({cur_mirror_ver} != {int(expected_base_version)})，请刷新界面核对最新金额后再提交"
+                    )
+                base_ver = int(expected_base_version)
+            else:
+                base_ver = cur_mirror_ver
+            existing = cur.execute(
+                "SELECT * FROM mobile_outbox WHERE op_id = ?",
+                (op_id_clean,),
+            ).fetchone()
+            if existing is not None:
+                if str(existing["request_hash"]) != req_hash:
+                    raise ValueError("同一 op_id 携带了不一致的离线操作参数")
+                ledger.conn.commit()
+                return {
+                    "op_id": op_id_clean,
+                    "device_seq": int(existing["device_seq"]),
+                    "status": str(existing["status"]),
+                    "duplicate": True,
+                }
+            next_seq = int(kv.get("mobile_device_seq") or 0) + 1
+            cur.execute(
+                "INSERT OR REPLACE INTO sync_metadata (key, value) VALUES ('mobile_device_seq', ?)",
+                (str(next_seq),),
+            )
+            cur.execute(
+                """INSERT INTO mobile_outbox
+                   (op_id, device_seq, op_type, base_account_version, server_id, ledger_epoch,
+                    payload_json, request_hash, status, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?)""",
+                (
+                    op_id_clean,
+                    next_seq,
+                    op_type,
+                    base_ver,
+                    server_id,
+                    ledger_epoch,
+                    payload_str,
+                    req_hash,
+                    now_str,
+                    now_str,
+                ),
+            )
+            ledger.conn.commit()
+            return {
+                "op_id": op_id_clean,
+                "device_seq": next_seq,
+                "base_account_version": base_ver,
+                "server_id": server_id,
+                "ledger_epoch": ledger_epoch,
+                "status": "PENDING",
+                "duplicate": False,
+            }
+        except Exception:
+            ledger.conn.rollback()
+            raise
+
+
 def _load_real_stocks_and_summary(ledger: Any, cfg: Dict[str, Any]):
     from db.account_ledger import REAL_ACCOUNT
     from jobs.market_monitor_runtime import _sync_config_account_fields, apply_sector_cache_to_stocks
 
-    ledger.ensure_initialized(cfg)
+    if not _is_paired_mirror(ledger):
+        ledger.ensure_initialized(cfg)
     account_stocks = ledger.stocks_for_committee_input(cfg, account=REAL_ACCOUNT)
     synced_cfg = _sync_config_account_fields(cfg, account_stocks)
     sector_map = _load_sector_mapping()
@@ -1062,7 +1246,8 @@ def refresh_prices_local() -> str:
         from services.ashare_allocation import active_model_key, shadow_model_key
         snapshot["allocation_model"] = active_model_key(synced_cfg)
         snapshot["shadow_model"] = shadow_model_key(synced_cfg)
-        _update_shadow_p7_mtm_local(prices, holdings, cash, t2_pending)
+        if not _is_paired_mirror(ledger):
+            _update_shadow_p7_mtm_local(prices, holdings, cash, t2_pending)
         atomic_write_json(_snapshot_path(), snapshot)
         return json.dumps(
             {"success": True, "snapshot": snapshot, "confirmed_alerts": confirmed_alerts},
@@ -1575,6 +1760,32 @@ def _prepare_portfolio_decisions(
         summary = ledger.account_summary("real")
         account_holdings = ledger.list_holdings("real")
         trades = ledger.list_trades("real", limit=100000)
+        if _is_paired_mirror(ledger):
+            # Phase 2B: When paired, Route B weekly plan is strictly read-only from desktop mirror
+            real_plan = None
+            if state_file.exists():
+                try:
+                    raw_alloc = json.loads(state_file.read_text(encoding="utf-8"))
+                    if isinstance(raw_alloc, dict):
+                        cand = (raw_alloc.get("accounts") or {}).get("real")
+                        if isinstance(cand, dict) and cand:
+                            real_plan = cand
+                except Exception as exc:
+                    log.warning("读取桌面镜像周计划失败: %s", exc)
+            if real_plan is not None:
+                for s in all_stocks:
+                    if is_ashare(s):
+                        sym = str(s["symbol"]).upper()
+                        out[sym] = plan_decision(
+                            real_plan,
+                            symbol=sym,
+                            price_info=prices.get(sym) or {},
+                            holdings=account_holdings,
+                            trades=trades,
+                            cash=summary.get("cash_cny", 0.0),
+                            require_market_open=True,
+                        )
+            return out, real_plan, ""
         imported = _imported_plan_between_weeks(
             state_file, primary_model, trading_mode, datetime.now(_SHANGHAI_TZ)
         )
@@ -1609,6 +1820,63 @@ def _prepare_portfolio_decisions(
     except Exception as exc:
         log.warning("A股组合计划暂停: %s", exc)
         return out, None, str(exc)
+
+
+def _build_behavioral_factor_context_paired(
+    stocks: List[Dict[str, Any]],
+    *,
+    model_key: str,
+    histories_cache: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Dict[str, Any]]:
+    """Read-only Route B primary factor context from desktop mirror (never writes state file)."""
+    state_file = _behavioral_state_path()
+    if not state_file.exists():
+        return {}
+    try:
+        active = json.loads(state_file.read_text(encoding="utf-8"))
+    except Exception as exc:
+        log.warning("桌面镜像主行为因子文件不可读，跳过计算: %s", exc)
+        return {}
+    if not isinstance(active, dict) or not active:
+        return {}
+    if active.get("model") and active.get("model") != model_key:
+        log.warning(
+            "桌面镜像主行为因子模型不匹配 (%s != %s)；跳过本轮因子映射",
+            active.get("model"),
+            model_key,
+        )
+        return {}
+    targets = active.get("targets") or {}
+    revision = str(active.get("targets_effective_at") or active.get("rebalance_date") or "")
+    if not isinstance(targets, dict) or not targets or not revision:
+        return {}
+
+    from core.ashare_behavioral_factor import assess_behavioral_universe
+    from jobs.market_monitor_quotes import apply_frozen_membership
+    from utils.market_data_provider import get_history_data
+
+    symbols = sorted({
+        str(stock.get("symbol") or "").strip().upper()
+        for stock in stocks
+        if str(stock.get("market") or "a").lower() == "a"
+        and len(str(stock.get("symbol") or "").strip()) == 6
+    })
+    histories: Dict[str, Any] = {}
+    for symbol in symbols:
+        cached = histories_cache.get(symbol) if histories_cache is not None else None
+        if cached is not None and not getattr(cached, "empty", True):
+            histories[symbol] = cached
+        else:
+            try:
+                frame = get_history_data(symbol, "2y")
+                if frame is not None and not getattr(frame, "empty", True):
+                    histories[symbol] = frame
+                    if histories_cache is not None:
+                        histories_cache[symbol] = frame
+            except Exception as exc:
+                log.warning("配对模式行为因子历史数据缺失 %s: %s", symbol, exc)
+    assessments = assess_behavioral_universe(histories, model_key=model_key) if histories else {}
+    return apply_frozen_membership(assessments, targets, revision, ";desktop_mirror_readonly")
 
 
 def run_full_analysis_local() -> str:
@@ -1655,13 +1923,21 @@ def run_full_analysis_local() -> str:
                 s["position_pct"] = round(units * px / total_assets * 100.0, 4)
 
         round_histories: Dict[str, Any] = {}
+        paired_mirror = _is_paired_mirror(ledger)
         try:
-            behavioral_factors = build_behavioral_factor_context(
-                all_stocks,
-                state_path=_behavioral_state_path(),
-                model_key=factor_model,
-                histories_cache=round_histories,
-            )
+            if paired_mirror:
+                behavioral_factors = _build_behavioral_factor_context_paired(
+                    all_stocks,
+                    model_key=factor_model,
+                    histories_cache=round_histories,
+                )
+            else:
+                behavioral_factors = build_behavioral_factor_context(
+                    all_stocks,
+                    state_path=_behavioral_state_path(),
+                    model_key=factor_model,
+                    histories_cache=round_histories,
+                )
         except Exception as exc:
             log.warning("A股行为因子横截面不可用: %s", exc)
             behavioral_factors = {}
@@ -1750,76 +2026,77 @@ def run_full_analysis_local() -> str:
         # Synchronize isolated Shadow P7 tracker alongside desktop production logic
         shadow_alert_msg: Optional[str] = None
         now_local = datetime.now(_SHANGHAI_TZ)
-        try:
-            from services.shadow_p7_tracker import (
-                invalidate_shadow_tracker_if_model_changed,
-                load_shadow_holding_symbols,
-                run_shadow_p7_round,
-            )
-
-            invalidate_shadow_tracker_if_model_changed(
-                primary_model=primary_model if use_portfolio else "__portfolio_disabled__",
-                shadow_model=shadow_model,
-                tracker_path=_shadow_p7_tracker_path(),
-                now=now_local,
-            )
-            if use_portfolio and shadow_model and primary_model != shadow_model and not (real_plan is None and not portfolio_err):
-                real_summary_now = ledger.account_summary("real")
-                real_holdings_now = ledger.list_holdings("real")
-                shadow_prices = dict(prices)
-                shadow_held_syms = load_shadow_holding_symbols(_shadow_p7_tracker_path())
-                missing_shadow = [
-                    s for s in shadow_held_syms
-                    if s not in shadow_prices or _safe_num((shadow_prices.get(s) or {}).get("price")) <= 0
-                ]
-                if missing_shadow:
-                    try:
-                        fetched_shadow = fetch_prices(missing_shadow)
-                        if isinstance(fetched_shadow, dict):
-                            shadow_prices.update({str(k).upper(): v for k, v in fetched_shadow.items()})
-                    except Exception as exc:
-                        log.warning("补充影子P7独有持仓报价失败 %s: %s", missing_shadow, exc)
-
-                entry_gates_ = {
-                    str(r["symbol"]).upper(): r.get("right_side_trend_gate")
-                    for r in results
-                    if r and r.get("success") and r.get("right_side_trend_gate")
-                }
-                gate_contexts_ = {
-                    str(r["symbol"]).upper(): r.get("gate_context")
-                    for r in results
-                    if r and r.get("success") and isinstance(r.get("gate_context"), dict) and r.get("gate_context")
-                }
-                captured_alerts: List[str] = []
-
-                def _android_shadow_notify(title: str, body: str) -> None:
-                    captured_alerts.append(f"{title}: {body}")
-
-                run_shadow_p7_round(
-                    config=synced_cfg,
-                    prices=shadow_prices,
-                    all_stocks=all_stocks,
-                    real_holdings=real_holdings_now,
-                    real_cash=float(real_summary_now.get("cash_cny", cash) or 0.0),
-                    real_pending_cash=float(real_summary_now.get("t2_pending_cash_cny", t2_pending) or 0.0),
-                    real_trades=real_trades_now,
-                    real_actionable=actionable,
-                    real_plan=real_plan,
-                    now=now_local,
-                    tracker_path=_shadow_p7_tracker_path(),
-                    alloc_state_path=_shadow_p7_alloc_state_path(),
-                    factor_state_path=_shadow_p7_factor_state_path(),
-                    report_md_path=_shadow_p7_report_md_path(),
-                    report_json_path=_shadow_p7_report_json_path(),
-                    notify_fn=_android_shadow_notify,
-                    prefetched_histories=round_histories or None,
-                    entry_gates_by_symbol=entry_gates_,
-                    gate_contexts_by_symbol=gate_contexts_ or None,
+        if not _is_paired_mirror(ledger):
+            try:
+                from services.shadow_p7_tracker import (
+                    invalidate_shadow_tracker_if_model_changed,
+                    load_shadow_holding_symbols,
+                    run_shadow_p7_round,
                 )
-                if captured_alerts:
-                    shadow_alert_msg = captured_alerts[-1]
-        except Exception as exc:
-            log.warning("影子P7对照轮次跳过: %s: %s", type(exc).__name__, exc)
+
+                invalidate_shadow_tracker_if_model_changed(
+                    primary_model=primary_model if use_portfolio else "__portfolio_disabled__",
+                    shadow_model=shadow_model,
+                    tracker_path=_shadow_p7_tracker_path(),
+                    now=now_local,
+                )
+                if use_portfolio and shadow_model and primary_model != shadow_model and not (real_plan is None and not portfolio_err):
+                    real_summary_now = ledger.account_summary("real")
+                    real_holdings_now = ledger.list_holdings("real")
+                    shadow_prices = dict(prices)
+                    shadow_held_syms = load_shadow_holding_symbols(_shadow_p7_tracker_path())
+                    missing_shadow = [
+                        s for s in shadow_held_syms
+                        if s not in shadow_prices or _safe_num((shadow_prices.get(s) or {}).get("price")) <= 0
+                    ]
+                    if missing_shadow:
+                        try:
+                            fetched_shadow = fetch_prices(missing_shadow)
+                            if isinstance(fetched_shadow, dict):
+                                shadow_prices.update({str(k).upper(): v for k, v in fetched_shadow.items()})
+                        except Exception as exc:
+                            log.warning("补充影子P7独有持仓报价失败 %s: %s", missing_shadow, exc)
+
+                    entry_gates_ = {
+                        str(r["symbol"]).upper(): r.get("right_side_trend_gate")
+                        for r in results
+                        if r and r.get("success") and r.get("right_side_trend_gate")
+                    }
+                    gate_contexts_ = {
+                        str(r["symbol"]).upper(): r.get("gate_context")
+                        for r in results
+                        if r and r.get("success") and isinstance(r.get("gate_context"), dict) and r.get("gate_context")
+                    }
+                    captured_alerts: List[str] = []
+
+                    def _android_shadow_notify(title: str, body: str) -> None:
+                        captured_alerts.append(f"{title}: {body}")
+
+                    run_shadow_p7_round(
+                        config=synced_cfg,
+                        prices=shadow_prices,
+                        all_stocks=all_stocks,
+                        real_holdings=real_holdings_now,
+                        real_cash=float(real_summary_now.get("cash_cny", cash) or 0.0),
+                        real_pending_cash=float(real_summary_now.get("t2_pending_cash_cny", t2_pending) or 0.0),
+                        real_trades=real_trades_now,
+                        real_actionable=actionable,
+                        real_plan=real_plan,
+                        now=now_local,
+                        tracker_path=_shadow_p7_tracker_path(),
+                        alloc_state_path=_shadow_p7_alloc_state_path(),
+                        factor_state_path=_shadow_p7_factor_state_path(),
+                        report_md_path=_shadow_p7_report_md_path(),
+                        report_json_path=_shadow_p7_report_json_path(),
+                        notify_fn=_android_shadow_notify,
+                        prefetched_histories=round_histories or None,
+                        entry_gates_by_symbol=entry_gates_,
+                        gate_contexts_by_symbol=gate_contexts_ or None,
+                    )
+                    if captured_alerts:
+                        shadow_alert_msg = captured_alerts[-1]
+            except Exception as exc:
+                log.warning("影子P7对照轮次跳过: %s: %s", type(exc).__name__, exc)
 
         holding_symbols = {
             str(h.get("symbol") or "").upper()
@@ -1924,12 +2201,19 @@ def run_single_analysis_local(
         factor_model = active_factor_model_key(synced_cfg)
         if norm_mkt == "a":
             try:
-                behavioral_factors = build_behavioral_factor_context(
-                    factor_universe,
-                    state_path=_behavioral_state_path(),
-                    model_key=factor_model,
-                    histories_cache=round_histories,
-                )
+                if _is_paired_mirror(ledger):
+                    behavioral_factors = _build_behavioral_factor_context_paired(
+                        factor_universe,
+                        model_key=factor_model,
+                        histories_cache=round_histories,
+                    )
+                else:
+                    behavioral_factors = build_behavioral_factor_context(
+                        factor_universe,
+                        state_path=_behavioral_state_path(),
+                        model_key=factor_model,
+                        histories_cache=round_histories,
+                    )
                 behavioral_factor = behavioral_factors.get(norm_sym)
             except Exception as exc:
                 log.warning("单标的行为因子计算失败: %s", exc)
@@ -2342,12 +2626,43 @@ def search_symbol_local(query: str, limit: int = 8) -> str:
     return json.dumps({"success": True, "results": results}, ensure_ascii=False)
 
 
-def add_to_watchlist_local(symbol: str, name: str, sector: str = "", market: str = "") -> str:
+def add_to_watchlist_local(
+    symbol: str,
+    name: str,
+    sector: str = "",
+    market: str = "",
+    op_id: str = "",
+) -> str:
     _require_init()
     norm_sym, norm_mkt = _normalize_symbol_market(symbol, market)
     cfg = _load_config_dict()
     ledger = _open_ledger()
     try:
+        mode = _write_mode_or_raise(ledger)
+        if mode == "outbox":
+            queued = _enqueue_mobile_outbox_op(
+                ledger,
+                op_type="ADD_WATCHLIST",
+                op_id=op_id,
+                payload={
+                    "symbol": norm_sym,
+                    "name": name or norm_sym,
+                    "market": norm_mkt,
+                    "sector": sector,
+                    "industry": sector,
+                    "min_lot_size": 200 if norm_sym.startswith("688") else 100,
+                },
+            )
+            return json.dumps(
+                {
+                    "success": True,
+                    "queued": True,
+                    "added": True,
+                    "op_id": queued["op_id"],
+                    "message": f"已加入同步队列，正在同步到桌面自选: {name or norm_sym}",
+                },
+                ensure_ascii=False,
+            )
         ledger.ensure_initialized(cfg)
         added = ledger.add_holding(
             account="real",
@@ -2368,12 +2683,35 @@ def add_to_watchlist_local(symbol: str, name: str, sector: str = "", market: str
         ledger.close()
 
 
-def delete_from_watchlist_local(symbol: str) -> str:
+def delete_from_watchlist_local(symbol: str, op_id: str = "") -> str:
     _require_init()
     norm_sym, _ = _normalize_symbol_market(symbol)
     cfg = _load_config_dict()
     ledger = _open_ledger()
     try:
+        mode = _write_mode_or_raise(ledger)
+        if mode == "outbox":
+            row = ledger.conn.execute(
+                "SELECT units FROM holdings WHERE account = 'real' AND UPPER(symbol) = ?",
+                (norm_sym,),
+            ).fetchone()
+            if row is not None and float(row["units"] or 0.0) > 1e-6:
+                raise ValueError(f"{norm_sym} 当前持有 {float(row['units']):.0f} 股，不能删除持仓标的")
+            queued = _enqueue_mobile_outbox_op(
+                ledger,
+                op_type="DELETE_WATCHLIST",
+                op_id=op_id,
+                payload={"symbol": norm_sym},
+            )
+            return json.dumps(
+                {
+                    "success": True,
+                    "queued": True,
+                    "op_id": queued["op_id"],
+                    "message": f"已加入同步队列，正在从桌面端删除关注: {norm_sym}",
+                },
+                ensure_ascii=False,
+            )
         ledger.ensure_initialized(cfg)
         deleted = ledger.delete_holding("real", norm_sym)
         if not deleted:
@@ -2395,6 +2733,7 @@ def update_holding_local(symbol: str, units: float, avg_cost: float, is_tracking
     cfg = _load_config_dict()
     ledger = _open_ledger()
     try:
+        _require_local_write_allowed(ledger)
         ledger.ensure_initialized(cfg)
         ok = ledger.update_holding(
             account="real",
@@ -2421,19 +2760,63 @@ def update_holding_local(symbol: str, units: float, avg_cost: float, is_tracking
         ledger.close()
 
 
-def execute_trade_local(symbol: str, direction: str, units: float, price: float, note: str = "") -> str:
+def execute_trade_local(
+    symbol: str,
+    direction: str,
+    units: float,
+    price: float,
+    note: str = "",
+    market: str = "",
+    op_id: str = "",
+) -> str:
     _require_init()
-    norm_sym, _ = _normalize_symbol_market(symbol)
+    norm_sym, norm_mkt = _normalize_symbol_market(symbol, market)
     cfg = _load_config_dict()
     ledger = _open_ledger()
     try:
+        mode = _write_mode_or_raise(ledger)
+        dir_up = str(direction or "").strip().upper()
+        units_val = float(units)
+        price_val = float(price)
+        if dir_up not in {"BUY", "SELL"} or units_val <= 0 or price_val <= 0:
+            raise ValueError("交易方向、股数或价格不合法")
+        if mode == "outbox":
+            today_iso = datetime.now(_SHANGHAI_TZ).strftime("%Y-%m-%d")
+            exec_iso = datetime.now(_SHANGHAI_TZ).isoformat(timespec="seconds")
+            queued = _enqueue_mobile_outbox_op(
+                ledger,
+                op_type="RECORD_MANUAL_FILL",
+                op_id=op_id,
+                payload={
+                    "symbol": norm_sym,
+                    "market": norm_mkt,
+                    "direction": dir_up,
+                    "units": units_val,
+                    "price": price_val,
+                    "trade_date": today_iso,
+                    "executed_at": exec_iso,
+                    "note": note or "android_sync_exec",
+                },
+            )
+            return json.dumps(
+                {
+                    "success": True,
+                    "queued": True,
+                    "op_id": queued["op_id"],
+                    "message": f"{norm_sym} {dir_up} 已进入同步队列，正在提交桌面端权威账本",
+                },
+                ensure_ascii=False,
+            )
         ledger.ensure_initialized(cfg)
         trade = ledger.apply_user_trade(
             symbol=norm_sym,
-            direction=direction.upper(),
-            units=float(units),
-            price=float(price),
+            direction=dir_up,
+            units=units_val,
+            price=price_val,
             note=note or "android_local_exec",
+            market=norm_mkt,
+            op_id=op_id or None,
+            source_device="android",
         )
         return json.dumps(
             {"success": True, "message": "本地记账成功", "trade": trade.__dict__},
@@ -2445,18 +2828,83 @@ def execute_trade_local(symbol: str, direction: str, units: float, price: float,
         ledger.close()
 
 
-def correct_cash_local(cash: float, t2_pending_cash: Optional[float] = None) -> str:
+def correct_cash_local(
+    cash: float,
+    t2_pending_cash: Optional[float] = None,
+    op_id: str = "",
+    base_account_version: Optional[int] = None,
+    expected_server_id: str = "",
+    expected_ledger_epoch: str = "",
+) -> str:
     _require_init()
     cfg = _load_config_dict()
     ledger = _open_ledger()
     try:
+        mode = _write_mode_or_raise(ledger)
+        cash_val = float(cash)
+        t2_val = float(t2_pending_cash) if t2_pending_cash is not None else None
+        if not math.isfinite(cash_val) or cash_val < 0 or (t2_val is not None and (not math.isfinite(t2_val) or t2_val < 0)):
+            raise ValueError("现金金额必须为非负有限数字")
+        if mode == "outbox":
+            queued = _enqueue_mobile_outbox_op(
+                ledger,
+                op_type="CORRECT_CASH",
+                op_id=op_id,
+                payload={"cash_cny": cash_val, "t2_pending_cash_cny": t2_val},
+                expected_base_version=base_account_version,
+                expected_server_id=expected_server_id,
+                expected_ledger_epoch=expected_ledger_epoch,
+            )
+            return json.dumps(
+                {
+                    "success": True,
+                    "queued": True,
+                    "op_id": queued["op_id"],
+                    "message": "现金修正已加入同步队列，正等待桌面端版本号校验并入账",
+                },
+                ensure_ascii=False,
+            )
+        # P1-7: Reject stale paired cash form submitted after unpairing
+        if str(expected_server_id or "").strip() or str(expected_ledger_epoch or "").strip():
+            raise ValueError("当前已解除桌面配对，请刷新设置页后再修改本地资金")
         ledger.ensure_initialized(cfg)
         ledger.correct_cash(
             account="real",
-            cash=float(cash),
-            t2_pending=float(t2_pending_cash) if t2_pending_cash is not None else None,
+            cash=cash_val,
+            t2_pending=t2_val,
         )
         return json.dumps({"success": True, "message": "可用现金/待交收现金修正成功"}, ensure_ascii=False)
+    except Exception as exc:
+        return json.dumps({"success": False, "error": str(exc)}, ensure_ascii=False)
+    finally:
+        ledger.close()
+
+
+def release_t2_cash_local(op_id: str = "") -> str:
+    _require_init()
+    cfg = _load_config_dict()
+    ledger = _open_ledger()
+    try:
+        mode = _write_mode_or_raise(ledger)
+        if mode == "outbox":
+            queued = _enqueue_mobile_outbox_op(
+                ledger,
+                op_type="RELEASE_T2_CASH",
+                op_id=op_id,
+                payload={},
+            )
+            return json.dumps(
+                {
+                    "success": True,
+                    "queued": True,
+                    "op_id": queued["op_id"],
+                    "message": "T+2 资金释放请求已加入同步队列",
+                },
+                ensure_ascii=False,
+            )
+        ledger.ensure_initialized(cfg)
+        released = ledger.release_pending_t2_cash("real")
+        return json.dumps({"success": True, "message": f"本地T+2资金已释放 ¥{released:.2f}"}, ensure_ascii=False)
     except Exception as exc:
         return json.dumps({"success": False, "error": str(exc)}, ensure_ascii=False)
     finally:
@@ -2469,12 +2917,13 @@ def import_config_local(json_str: str) -> str:
         cfg = json.loads(json_str)
         if not isinstance(cfg, dict):
             raise ValueError("配置必须是 JSON 对象")
-        cfg.setdefault("ashare_allocation_model", "ashare_e30_cv_iv_v1")
-        cfg.setdefault("ashare_shadow_model", "ashare_transaction_cost_regularized_v1")
-        cfg.setdefault("ashare_shadow_cycles", 4)
-        _save_config_dict(cfg)
         ledger = _open_ledger()
         try:
+            _require_local_write_allowed(ledger)
+            cfg.setdefault("ashare_allocation_model", "ashare_e30_cv_iv_v1")
+            cfg.setdefault("ashare_shadow_model", "ashare_transaction_cost_regularized_v1")
+            cfg.setdefault("ashare_shadow_cycles", 4)
+            _save_config_dict(cfg)
             ledger.initialize_from_monitor_config(cfg, reset=True)
         finally:
             ledger.close()
@@ -2573,10 +3022,28 @@ def get_route_b_vs_p7_comparison_local() -> str:
         primary_label = model_labels.get(primary_model, primary_model)
         shadow_label = model_labels.get(shadow_model, shadow_model)
 
+        paired_mode = False
+        sync_kv_cmp: Dict[str, str] = {}
+        try:
+            ledger_chk = _open_ledger()
+            try:
+                paired_mode = _is_paired_mirror(ledger_chk)
+                if paired_mode:
+                    sync_kv_cmp = _read_sync_kv(ledger_chk.conn)
+            finally:
+                ledger_chk.close()
+        except Exception:
+            paired_mode = False
+            sync_kv_cmp = {}
+        auth_source = "desktop_mirror" if paired_mode else "local_standalone"
+        mirror_at = sync_kv_cmp.get("desktop_strategy_mirror_at", "") if paired_mode else ""
+
         def waiting(message, can_start=False):
             return json.dumps({
                 "success": True, "initialized": False, "waiting_message": message,
-                "can_start": can_start, "primary_model": primary_model, "shadow_model": shadow_model,
+                "can_start": False if paired_mode else can_start,
+                "authoritative_source": auth_source, "strategy_mirror_at": mirror_at,
+                "primary_model": primary_model, "shadow_model": shadow_model,
                 "holding_diffs": [], "operation_diffs": [], "daily_curve": [],
             }, ensure_ascii=False)
 
@@ -3051,6 +3518,8 @@ def get_route_b_vs_p7_comparison_local() -> str:
             "cv_exposure": cv_exposure,
             "summary_notes": summary_notes,
             "operation_diffs": operation_diffs,
+            "authoritative_source": auth_source,
+            "strategy_mirror_at": mirror_at,
         }
         return json.dumps(payload, ensure_ascii=False)
     except Exception as exc:
@@ -3080,3 +3549,1139 @@ def clear_cache_local(retention_months: int = 2) -> str:
         )
     except Exception as exc:
         return json.dumps({"ok": False, "message": f"清理失败: {exc}"}, ensure_ascii=False)
+
+
+# ==========================================
+# Phase 1A: Desktop Authoritative Sync Mirror
+# ==========================================
+
+
+def _read_sync_kv(conn: Any) -> Dict[str, str]:
+    rows = conn.execute("SELECT key, value FROM sync_metadata").fetchall()
+    return {str(r["key"]): str(r["value"]) for r in rows}
+
+
+def get_sync_state_local() -> str:
+    """Return mobile's current desktop-mirror checkpoint & real account summary."""
+    _require_init()
+    ledger = _open_ledger()
+    try:
+        with ledger._lock:
+            kv = _read_sync_kv(ledger.conn)
+            acct = ledger.conn.execute(
+                "SELECT cash_cny, version, updated_at FROM accounts WHERE account = 'real'"
+            ).fetchone()
+            pending = ledger._pending_cash("real")
+            h_cnt = ledger.conn.execute(
+                "SELECT COUNT(*) AS n FROM holdings WHERE account = 'real' AND units > 0"
+            ).fetchone()
+            w_cnt = ledger.conn.execute(
+                "SELECT COUNT(*) AS n FROM holdings WHERE account = 'real' AND units <= 0"
+            ).fetchone()
+            outbox_rows = ledger.conn.execute(
+                "SELECT status, COUNT(*) AS n FROM mobile_outbox GROUP BY status"
+            ).fetchall()
+            outbox_counts = {str(r["status"]): int(r["n"]) for r in outbox_rows}
+        return json.dumps(
+            {
+                "success": True,
+                "paired": bool(kv.get("desktop_server_id")),
+                "device_role": kv.get("desktop_device_role", "mobile_readonly"),
+                "desktop_server_id": kv.get("desktop_server_id", ""),
+                "desktop_ledger_epoch": kv.get("desktop_ledger_epoch", ""),
+                "last_synced_seq": int(kv.get("desktop_last_synced_seq") or 0),
+                "desktop_account_version": int(kv.get("desktop_account_version") or 0),
+                "last_synced_at": kv.get("desktop_last_synced_at", ""),
+                "cash_cny": round(float(acct["cash_cny"] if acct else 0.0), 2),
+                "t2_pending_cash_cny": round(float(pending or 0.0), 2),
+                "holdings_count": int(h_cnt["n"] if h_cnt else 0),
+                "watchlist_count": int(w_cnt["n"] if w_cnt else 0),
+                "pending_outbox_count": outbox_counts.get("PENDING", 0) + outbox_counts.get("SENDING", 0),
+                "conflict_outbox_count": outbox_counts.get("CONFLICT", 0) + outbox_counts.get("INVALID", 0),
+                "strategy_mirror_hash": kv.get("desktop_strategy_mirror_hash", ""),
+                "strategy_mirror_at": kv.get("desktop_strategy_mirror_at", ""),
+            },
+            ensure_ascii=False,
+        )
+    except Exception as exc:
+        return json.dumps({"success": False, "error": str(exc)}, ensure_ascii=False)
+    finally:
+        ledger.close()
+
+
+def install_desktop_strategy_mirror_local(mirror_json: str) -> str:
+    """Install desktop-authoritative Route B weekly plan, factor state, and Shadow P7 mirror (read-only)."""
+    _require_init()
+    from utils.safe_persistence import atomic_write_json
+
+    try:
+        payload = json.loads(mirror_json)
+        if not isinstance(payload, dict):
+            raise ValueError("无效的策略镜像载荷")
+        rem_sid = str(payload.get("server_id") or "").strip()
+        rem_epoch = str(payload.get("ledger_epoch") or "").strip()
+        if not rem_sid or not rem_epoch:
+            raise ValueError("策略镜像缺少 server_id 或 ledger_epoch")
+
+        sections = {
+            "ashare_allocation_state": _allocation_state_path(),
+            "behavioral_factor_state": _behavioral_state_path(),
+            "shadow_p7_ab_tracker": _shadow_p7_tracker_path(),
+            "shadow_p7_allocation_state": _shadow_p7_alloc_state_path(),
+            "shadow_p7_behavioral_factor_state": _shadow_p7_factor_state_path(),
+            "route_b_vs_p7_report": _shadow_p7_report_json_path(),
+        }
+        for key in sections:
+            if key not in payload or not isinstance(payload[key], dict):
+                raise ValueError(f"策略镜像字段 {key} 缺失或不是对象")
+
+        # Validate JSON serialization up front before mutating any local file
+        for key in sections:
+            if payload[key]:
+                json.dumps(payload[key], ensure_ascii=False)
+
+        ledger = _open_ledger()
+        try:
+            with ledger._lock:
+                kv = _read_sync_kv(ledger.conn)
+                local_sid = kv.get("desktop_server_id", "").strip()
+                local_epoch = kv.get("desktop_ledger_epoch", "").strip()
+                if not local_sid or not local_epoch:
+                    raise ValueError("当前未配对桌面账本，拒绝安装策略镜像")
+                if rem_sid != local_sid or rem_epoch != local_epoch:
+                    raise ValueError("策略镜像来源与当前桌面账本身份/世代不匹配")
+
+            # Capture exact pre-install state so partial multi-file failure rolls back cleanly
+            backups: Dict[Path, Optional[bytes]] = {}
+            for path in sections.values():
+                backups[path] = path.read_bytes() if path.exists() else None
+
+            applied_paths: List[Path] = []
+            updated_files: List[str] = []
+            now_sync = datetime.now(_SHANGHAI_TZ).isoformat(timespec="seconds")
+            mirror_hash = str(payload.get("mirror_hash") or "").strip()
+            meta = payload.get("strategy_meta") if isinstance(payload.get("strategy_meta"), dict) else {}
+            plan_rev = str(meta.get("plan_revision") or "")
+            try:
+                for key, path in sections.items():
+                    data = payload[key]
+                    if data:
+                        path.parent.mkdir(parents=True, exist_ok=True)
+                        applied_paths.append(path)
+                        atomic_write_json(path, data)
+                        updated_files.append(path.name)
+                    elif path.exists():
+                        applied_paths.append(path)
+                        path.unlink(missing_ok=True)
+                        updated_files.append(f"removed:{path.name}")
+
+                with ledger._lock:
+                    with ledger.conn:
+                        ledger.conn.execute(
+                            "INSERT OR REPLACE INTO sync_metadata (key, value) VALUES ('desktop_strategy_mirror_hash', ?)",
+                            (mirror_hash,),
+                        )
+                        ledger.conn.execute(
+                            "INSERT OR REPLACE INTO sync_metadata (key, value) VALUES ('desktop_strategy_mirror_at', ?)",
+                            (now_sync,),
+                        )
+            except Exception:
+                # Roll back all modified strategy files to pre-install bytes / absence
+                for path in reversed(applied_paths):
+                    prev_bytes = backups.get(path)
+                    try:
+                        if prev_bytes is None:
+                            path.unlink(missing_ok=True)
+                        else:
+                            path.parent.mkdir(parents=True, exist_ok=True)
+                            tmp_rb = path.parent / f".{path.name}.rollback.tmp"
+                            tmp_rb.write_bytes(prev_bytes)
+                            tmp_rb.replace(path)
+                    except OSError:
+                        log.exception("策略镜像回滚失败: %s", path)
+                raise
+
+            return json.dumps(
+                {
+                    "success": True,
+                    "mirror_hash": mirror_hash,
+                    "plan_revision": plan_rev,
+                    "updated_files": updated_files,
+                },
+                ensure_ascii=False,
+            )
+        finally:
+            ledger.close()
+    except Exception as exc:
+        log.exception("install_desktop_strategy_mirror_local failed: %s", exc)
+        return json.dumps({"success": False, "error": str(exc)}, ensure_ascii=False)
+
+
+def clear_sync_metadata_local(purge_outbox: bool = False) -> str:
+    """Exit paired mirror mode; retain unconfirmed outbox rows unless purge_outbox=True."""
+    _require_init()
+    ledger = _open_ledger()
+    try:
+        with ledger._lock:
+            ledger.conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur = ledger.conn.cursor()
+                cur.execute("DELETE FROM sync_metadata WHERE key LIKE 'desktop_%'")
+                if purge_outbox:
+                    cur.execute("DELETE FROM mobile_outbox")
+                else:
+                    cur.execute(
+                        """UPDATE mobile_outbox
+                           SET status = 'CONFLICT',
+                               error_code = 'AUTH_REVOKED',
+                               error_message = '设备授权已失效，操作已保留在本地队列；重新配对同一桌面账本后可核对重试'
+                           WHERE status IN ('PENDING', 'SENDING')"""
+                    )
+                cur.execute(
+                    "UPDATE accounts SET initialized_from = 'local_unpaired' WHERE account = 'real' AND initialized_from = 'desktop_sync'"
+                )
+                ledger.conn.commit()
+            except Exception:
+                ledger.conn.rollback()
+                raise
+        return json.dumps({"success": True, "paired": False}, ensure_ascii=False)
+    except Exception as exc:
+        return json.dumps({"success": False, "error": str(exc)}, ensure_ascii=False)
+    finally:
+        ledger.close()
+
+
+def _refresh_mobile_config_and_snapshot_after_sync(
+    ledger: Any,
+    config_meta: Optional[Dict[str, Any]] = None,
+    *,
+    strict_materialization: bool = False,
+) -> Dict[str, Any]:
+    cfg = _load_config_dict()
+    if isinstance(config_meta, dict):
+        if config_meta.get("trading_mode"):
+            from jobs.trading_mode import normalize_trading_mode
+
+            cfg["trading_mode"] = normalize_trading_mode(config_meta["trading_mode"])
+        if float(config_meta.get("total_assets") or 0.0) > 0:
+            cfg["total_assets"] = float(config_meta["total_assets"])
+        if config_meta.get("allocation_model"):
+            cfg["ashare_allocation_model"] = str(config_meta["allocation_model"])
+        if config_meta.get("shadow_model"):
+            cfg["ashare_shadow_model"] = str(config_meta["shadow_model"])
+    if _is_paired_mirror(ledger):
+        real_holdings = ledger.list_holdings("real")
+        if not real_holdings:
+            cfg["holdings"] = []
+            cfg["watchlist"] = []
+    _save_config_dict(cfg)
+    if strict_materialization:
+        ledger._publish_account_views(_config_path(), _snapshot_path())
+        return json.loads(_snapshot_path().read_text(encoding="utf-8"))
+    ledger.sync_to_config_and_snapshot()
+    if _snapshot_path().exists():
+        try:
+            return json.loads(_snapshot_path().read_text(encoding="utf-8"))
+        except Exception:
+            return {}
+    return {}
+
+
+def install_desktop_sync_snapshot_local(snapshot_json: str) -> str:
+    """Atomically install desktop's authoritative Phase 1A real-account baseline snapshot."""
+    import sqlite3
+
+    _require_init()
+    try:
+        payload = json.loads(snapshot_json)
+        required_keys = ("server_id", "ledger_epoch", "snapshot_seq", "account_version", "cash_cny", "holdings")
+        if (
+            not isinstance(payload, dict)
+            or any(k not in payload or payload.get(k) is None for k in required_keys)
+            or not isinstance(payload.get("holdings"), list)
+        ):
+            raise ValueError("无效的桌面同步快照载荷")
+        server_id = str(payload["server_id"] or "").strip()
+        ledger_epoch = str(payload["ledger_epoch"] or "").strip()
+        if not server_id or not ledger_epoch:
+            raise ValueError("无效的桌面同步快照载荷：缺少 server_id 或 ledger_epoch")
+        if isinstance(payload["snapshot_seq"], bool) or isinstance(payload["account_version"], bool):
+            raise ValueError("无效的桌面同步快照载荷")
+        snapshot_seq = int(payload["snapshot_seq"])
+        acct_ver = int(payload["account_version"])
+        cash_cny = float(payload["cash_cny"])
+        if snapshot_seq < 0 or acct_ver < 1 or not math.isfinite(cash_cny) or cash_cny < 0:
+            raise ValueError("无效的桌面同步快照载荷")
+        init_eq_raw = payload.get("initial_equity_cny")
+        init_eq = float(init_eq_raw) if init_eq_raw is not None else cash_cny
+        if not math.isfinite(init_eq) or init_eq < 0:
+            raise ValueError("无效的桌面同步快照载荷")
+        updated_at = str(payload.get("updated_at") or datetime.now(_SHANGHAI_TZ).isoformat(timespec="seconds"))
+        holdings = payload["holdings"]
+        deleted_holdings_raw = payload.get("deleted_holdings")
+        settlements_raw = payload.get("cash_settlements")
+        trades_raw = payload.get("trades")
+        if deleted_holdings_raw is not None and not isinstance(deleted_holdings_raw, list):
+            raise ValueError("无效的桌面同步快照载荷：deleted_holdings 必须为列表")
+        if settlements_raw is not None and not isinstance(settlements_raw, list):
+            raise ValueError("无效的桌面同步快照载荷：cash_settlements 必须为列表")
+        if trades_raw is not None and not isinstance(trades_raw, list):
+            raise ValueError("无效的桌面同步快照载荷：trades 必须为列表")
+        deleted_holdings = list(deleted_holdings_raw or [])
+        settlements = list(settlements_raw or [])
+        trades = list(trades_raw or [])
+        for h in holdings:
+            if not isinstance(h, dict):
+                raise ValueError("无效的持仓快照记录")
+            h_units = float(h.get("units") or 0.0)
+            h_cost = float(h.get("avg_cost") or 0.0)
+            if "min_lot_size" in h and h["min_lot_size"] is not None:
+                raw_lot = h["min_lot_size"]
+                if type(raw_lot) is not int or raw_lot < 1:
+                    raise ValueError("无效的持仓 min_lot_size 字段")
+                h_lot = raw_lot
+            else:
+                h_lot = 100
+            if not math.isfinite(h_units) or not math.isfinite(h_cost) or h_units < 0 or h_cost < 0 or h_lot < 1:
+                raise ValueError("无效的持仓数值字段")
+        for st in settlements:
+            if not isinstance(st, dict):
+                raise ValueError("无效的待交收记录")
+            st_amt = float(st.get("amount_cny") or 0.0)
+            if not math.isfinite(st_amt) or st_amt < 0:
+                raise ValueError("无效的待交收金额")
+        for t in trades:
+            if not isinstance(t, dict):
+                raise ValueError("无效的成交快照记录")
+            t_units = float(t.get("units") or 0.0)
+            t_price = float(t.get("price") or 0.0)
+            t_delta = float(t.get("cash_delta") or 0.0)
+            if not (math.isfinite(t_units) and math.isfinite(t_price) and math.isfinite(t_delta)):
+                raise ValueError("无效的成交数值字段")
+        now_sync = datetime.now(_SHANGHAI_TZ).isoformat(timespec="seconds")
+
+        ledger = _open_ledger()
+        backup_conn: Optional[sqlite3.Connection] = None
+        try:
+            was_already_paired = _is_paired_mirror(ledger)
+            if not was_already_paired:
+                backup_conn = sqlite3.connect(":memory:")
+                with ledger._lock:
+                    ledger.conn.backup(backup_conn)
+            with ledger._lock:
+                ledger.conn.execute("BEGIN IMMEDIATE")
+                try:
+                    cur = ledger.conn.cursor()
+                    cur.execute(
+                        """INSERT INTO accounts
+                           (account, cash_cny, initial_equity_cny, initialized_from, version, created_at, updated_at)
+                           VALUES ('real', ?, ?, 'desktop_sync', ?, ?, ?)
+                           ON CONFLICT(account) DO UPDATE SET
+                             cash_cny = excluded.cash_cny,
+                             initial_equity_cny = excluded.initial_equity_cny,
+                             initialized_from = 'desktop_sync',
+                             version = excluded.version,
+                             updated_at = excluded.updated_at""",
+                        (cash_cny, init_eq, acct_ver, now_sync, updated_at),
+                    )
+                    # Ensure committee row exists too so schema invariants remain valid
+                    cur.execute(
+                        """INSERT OR IGNORE INTO accounts
+                           (account, cash_cny, initial_equity_cny, initialized_from, version, created_at, updated_at)
+                           VALUES ('committee', ?, ?, 'desktop_sync', 1, ?, ?)""",
+                        (cash_cny, init_eq, now_sync, updated_at),
+                    )
+                    cur.execute("DELETE FROM holdings WHERE account = 'real'")
+                    cur.execute("DELETE FROM deleted_holdings WHERE account = 'real'")
+                    for dh in deleted_holdings:
+                        dsym = str(dh.get("symbol") or "").strip().upper()
+                        if not dsym:
+                            continue
+                        cur.execute(
+                            """INSERT OR REPLACE INTO deleted_holdings (account, symbol, deleted_at)
+                               VALUES ('real', ?, ?)""",
+                            (dsym, str(dh.get("deleted_at") or now_sync)),
+                        )
+                    for h in holdings:
+                        sym = str(h.get("symbol") or "").strip().upper()
+                        if not sym:
+                            continue
+                        cur.execute(
+                            """INSERT INTO holdings
+                               (account, symbol, name, market, sector, industry, units, avg_cost,
+                                cost_currency, min_lot_size, version)
+                               VALUES ('real', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                            (
+                                sym,
+                                str(h.get("name") or sym),
+                                str(h.get("market") or "a").lower(),
+                                str(h.get("sector") or ""),
+                                str(h.get("industry") or ""),
+                                float(h.get("units") or 0.0),
+                                float(h.get("avg_cost") or 0.0),
+                                str(h.get("cost_currency") or "CNY"),
+                                int(h.get("min_lot_size") or 100),
+                                int(h.get("version") or 1),
+                            ),
+                        )
+                    # P0-F: Relocate any existing local settlement colliding on desktop's settlement PK
+                    # (covers committee rows AND historical settled/cleared real rows), and decouple
+                    # mobile trades.id PK from desktop server_trade_id!
+                    cur.execute("DELETE FROM trades WHERE account = 'real'")
+                    trade_id_map: Dict[int, int] = {}
+                    for t in trades:
+                        srv_tid = int(t.get("server_trade_id") or t.get("id") or 0)
+                        t_cur = cur.execute(
+                            """INSERT INTO trades
+                               (ts, trade_date, account, symbol, direction, units, price, cash_delta,
+                                source, verdict, confidence, note, decision_id, idempotency_key,
+                                server_trade_id, op_id, executed_at)
+                               VALUES (?, ?, 'real', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                            (
+                                str(t.get("ts") or now_sync),
+                                str(t.get("trade_date") or "")[:10],
+                                str(t.get("symbol") or "").upper(),
+                                str(t.get("direction") or "BUY").upper(),
+                                float(t.get("units") or 0.0),
+                                float(t.get("price") or 0.0),
+                                float(t.get("cash_delta") or 0.0),
+                                str(t.get("source") or "desktop_sync"),
+                                t.get("verdict"),
+                                t.get("confidence"),
+                                t.get("note") or "",
+                                t.get("decision_id"),
+                                t.get("idempotency_key"),
+                                srv_tid if srv_tid > 0 else None,
+                                t.get("op_id"),
+                                t.get("executed_at"),
+                            ),
+                        )
+                        if srv_tid > 0 and t_cur.lastrowid:
+                            trade_id_map[srv_tid] = int(t_cur.lastrowid)
+                    cur.execute("DELETE FROM cash_settlements WHERE account = 'real' AND status = 'pending'")
+                    expected_real_t2 = 0.0
+                    for st in settlements:
+                        st_id = st.get("id")
+                        if st_id is not None:
+                            clash = cur.execute(
+                                """SELECT account, symbol, amount_cny, trade_date, settle_date,
+                                          source, status, created_at, settled_at, trade_id
+                                   FROM cash_settlements WHERE id = ?""",
+                                (st_id,),
+                            ).fetchone()
+                            if clash is not None:
+                                # Relocate the colliding local row (committee or historical real) to a new autoincrement id
+                                cur.execute("DELETE FROM cash_settlements WHERE id = ?", (st_id,))
+                                cur.execute(
+                                    """INSERT INTO cash_settlements
+                                       (account, symbol, amount_cny, trade_date, settle_date,
+                                        source, status, created_at, settled_at, trade_id)
+                                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                                    (
+                                        clash["account"],
+                                        clash["symbol"],
+                                        clash["amount_cny"],
+                                        clash["trade_date"],
+                                        clash["settle_date"],
+                                        clash["source"],
+                                        clash["status"],
+                                        clash["created_at"],
+                                        clash["settled_at"],
+                                        clash["trade_id"],
+                                    ),
+                                )
+                        st_amt = float(st.get("amount_cny") or 0.0)
+                        expected_real_t2 += st_amt
+                        raw_tid = st.get("trade_id")
+                        mapped_tid = trade_id_map.get(int(raw_tid), raw_tid) if raw_tid is not None else None
+                        cur.execute(
+                            """INSERT INTO cash_settlements
+                               (id, account, symbol, amount_cny, trade_date, settle_date, source, status, created_at, settled_at, trade_id)
+                               VALUES (?, 'real', ?, ?, ?, ?, ?, 'pending', ?, ?, ?)""",
+                            (
+                                st_id,
+                                str(st.get("symbol") or ""),
+                                st_amt,
+                                str(st.get("trade_date") or ""),
+                                str(st.get("settle_date") or ""),
+                                str(st.get("source") or "desktop_sync"),
+                                str(st.get("created_at") or now_sync),
+                                st.get("settled_at"),
+                                mapped_tid,
+                            ),
+                        )
+                    actual_real_t2_row = cur.execute(
+                        "SELECT COALESCE(SUM(amount_cny), 0.0) AS total FROM cash_settlements WHERE account = 'real' AND status = 'pending'"
+                    ).fetchone()
+                    actual_real_t2 = float(actual_real_t2_row["total"] if actual_real_t2_row else 0.0)
+                    if abs(actual_real_t2 - expected_real_t2) >= 0.01:
+                        raise ValueError(
+                            f"待交收资金快照校验失败 (actual={actual_real_t2:.2f}, expected={expected_real_t2:.2f})"
+                        )
+                    for k, v in (
+                        ("desktop_server_id", server_id),
+                        ("desktop_ledger_epoch", ledger_epoch),
+                        ("desktop_last_synced_seq", str(snapshot_seq)),
+                        ("desktop_account_version", str(acct_ver)),
+                        ("desktop_last_synced_at", now_sync),
+                    ):
+                        cur.execute(
+                            "INSERT OR REPLACE INTO sync_metadata (key, value) VALUES (?, ?)",
+                            (k, v),
+                        )
+                    dev_role = str(payload.get("device_role") or payload.get("role") or "").strip()
+                    if dev_role:
+                        cur.execute(
+                            "INSERT OR REPLACE INTO sync_metadata (key, value) VALUES ('desktop_device_role', ?)",
+                            (dev_role,),
+                        )
+                    # P0-2 / P0-B: Never silently replay PENDING operations across different or blank server_id / ledger_epoch
+                    cur.execute(
+                        """UPDATE mobile_outbox
+                           SET status = 'CONFLICT',
+                               error_code = 'EPOCH_MISMATCH',
+                               error_message = '桌面端账本世代或服务器已变更，请核对最新持仓/资金后选择按新账本重试或放弃',
+                               updated_at = ?
+                           WHERE status IN ('PENDING', 'SENDING')
+                             AND (COALESCE(server_id, '') != ? OR COALESCE(ledger_epoch, '') != ?)""",
+                        (now_sync, server_id, ledger_epoch),
+                    )
+                    ledger.conn.commit()
+                except Exception:
+                    ledger.conn.rollback()
+                    raise
+
+            try:
+                snapshot = _refresh_mobile_config_and_snapshot_after_sync(
+                    ledger,
+                    config_meta=payload.get("config_meta"),
+                    strict_materialization=True,
+                )
+            except Exception:
+                # During INITIAL pairing, restore full pre-existing SQLite state (trades, holdings, cash, unpaired meta).
+                # Already-paired devices keep mirror protection until snapshot recovery succeeds or explicit unpair runs.
+                if not was_already_paired and backup_conn is not None:
+                    try:
+                        with ledger._lock:
+                            if ledger.conn.in_transaction:
+                                ledger.conn.rollback()
+                            backup_conn.backup(ledger.conn)
+                    except Exception:
+                        log.exception("Failed to restore pre-pairing SQLite backup after snapshot error")
+                elif not was_already_paired:
+                    try:
+                        with ledger._lock:
+                            ledger.conn.execute("BEGIN IMMEDIATE")
+                            ledger.conn.execute("DELETE FROM sync_metadata WHERE key LIKE 'desktop_%'")
+                            ledger.conn.execute(
+                                "UPDATE accounts SET initialized_from = 'local_unpaired' WHERE account = 'real' AND initialized_from = 'desktop_sync'"
+                            )
+                            ledger.conn.commit()
+                    except Exception:
+                        log.exception("Failed to rollback desktop_server_id after snapshot error")
+                raise
+            return json.dumps(
+                {
+                    "success": True,
+                    "last_synced_seq": snapshot_seq,
+                    "account_version": acct_ver,
+                    "ledger_epoch": ledger_epoch,
+                    "snapshot": snapshot,
+                },
+                ensure_ascii=False,
+            )
+        finally:
+            if backup_conn is not None:
+                backup_conn.close()
+            ledger.close()
+    except Exception as exc:
+        log.exception("install_desktop_sync_snapshot_local failed: %s", exc)
+        return json.dumps({"success": False, "error": str(exc)}, ensure_ascii=False)
+
+
+def apply_desktop_sync_events_local(pull_json: str) -> str:
+    """Apply incremental read-only events from desktop /api/sync/pull atomically."""
+    _require_init()
+    try:
+        payload = json.loads(pull_json)
+        if not isinstance(payload, dict):
+            raise ValueError("无效的桌面增量事件载荷")
+        events = list(payload.get("events") or [])
+        remote_epoch = str(payload.get("ledger_epoch") or "")
+        remote_server_id = str(payload.get("server_id") or "")
+        has_more = bool(payload.get("has_more", False))
+        now_sync = datetime.now(_SHANGHAI_TZ).isoformat(timespec="seconds")
+
+        ledger = _open_ledger()
+        try:
+            applied_count = 0
+            needs_full_snapshot = False
+            last_seq = 0
+            latest_acct_ver = 0
+            with ledger._lock:
+                kv = _read_sync_kv(ledger.conn)
+                local_epoch = kv.get("desktop_ledger_epoch", "")
+                local_server_id = kv.get("desktop_server_id", "")
+                last_seq = int(kv.get("desktop_last_synced_seq") or 0)
+                latest_acct_ver = int(kv.get("desktop_account_version") or 0)
+                initial_seq = last_seq
+                initial_acct_ver = latest_acct_ver
+                if not local_epoch or (remote_epoch and remote_epoch != local_epoch) or (
+                    remote_server_id and local_server_id and remote_server_id != local_server_id
+                ):
+                    return json.dumps(
+                        {
+                            "success": True,
+                            "needs_full_snapshot": True,
+                            "applied_count": 0,
+                            "last_synced_seq": last_seq,
+                            "has_more": False,
+                        },
+                        ensure_ascii=False,
+                    )
+
+                ledger.conn.execute("BEGIN IMMEDIATE")
+                try:
+                    cur = ledger.conn.cursor()
+                    for ev in sorted(events, key=lambda x: int(x.get("seq") or 0)):
+                        seq = int(ev.get("seq") or 0)
+                        if seq <= last_seq:
+                            continue
+                        ev_type = str(ev.get("event_type") or "")
+                        acct = str(ev.get("account") or "")
+                        acct_ver = int(ev.get("account_version") or latest_acct_ver)
+                        ev_data = ev.get("payload") or {}
+                        if acct == "real":
+                            if ev_type == "LEDGER_EPOCH_RESET":
+                                needs_full_snapshot = True
+                                break
+                            elif ev_type == "TRADE_RECORDED":
+                                sym = str(ev_data.get("symbol") or "").upper()
+                                mkt = str(ev_data.get("market") or "a").lower()
+                                srv_tid = int(ev_data.get("server_trade_id") or ev_data.get("trade_id") or 0)
+                                new_units = float(ev_data.get("new_units") or 0.0)
+                                new_avg = float(ev_data.get("new_avg_cost") or 0.0)
+                                new_cash = float(ev_data.get("new_cash_cny") or 0.0)
+                                cur.execute(
+                                    "DELETE FROM deleted_holdings WHERE account = 'real' AND UPPER(symbol) = ?",
+                                    (sym,),
+                                )
+                                cur.execute(
+                                    """INSERT INTO holdings
+                                       (account, symbol, name, market, sector, industry, units, avg_cost,
+                                        cost_currency, min_lot_size, version)
+                                       VALUES ('real', ?, ?, ?, '', '', ?, ?, 'CNY', 100, 1)
+                                       ON CONFLICT(account, symbol) DO UPDATE SET
+                                         units = excluded.units,
+                                         avg_cost = excluded.avg_cost,
+                                         market = excluded.market,
+                                         version = COALESCE(holdings.version, 1) + 1""",
+                                    (sym, sym, mkt, new_units, new_avg),
+                                )
+                                cur.execute(
+                                    "UPDATE accounts SET cash_cny = ?, version = ?, updated_at = ? WHERE account = 'real'",
+                                    (new_cash, acct_ver, now_sync),
+                                )
+                                if ev_data.get("settlement_id") and ev_data.get("settle_date"):
+                                    sid = int(ev_data["settlement_id"])
+                                    exp_amt = float(ev_data.get("units") or 0.0) * float(ev_data.get("price") or 0.0)
+                                    exp_settle = str(ev_data["settle_date"])
+                                    existing_st = cur.execute(
+                                        """SELECT account, symbol, amount_cny, settle_date, status
+                                           FROM cash_settlements WHERE id = ?""",
+                                        (sid,),
+                                    ).fetchone()
+                                    if existing_st is not None:
+                                        if (
+                                            str(existing_st["account"]) != "real"
+                                            or str(existing_st["symbol"] or "").upper() != sym
+                                            or abs(float(existing_st["amount_cny"] or 0.0) - exp_amt) >= 0.01
+                                            or str(existing_st["settle_date"] or "") != exp_settle
+                                            or str(existing_st["status"] or "") != "pending"
+                                        ):
+                                            needs_full_snapshot = True
+                                            break
+                                    else:
+                                        cur.execute(
+                                            """INSERT INTO cash_settlements
+                                               (id, account, symbol, amount_cny, trade_date, settle_date, source, status, created_at, trade_id)
+                                               VALUES (?, 'real', ?, ?, ?, ?, ?, 'pending', ?, ?)""",
+                                            (
+                                                sid,
+                                                sym,
+                                                exp_amt,
+                                                str(ev_data.get("trade_date") or "")[:10],
+                                                exp_settle,
+                                                str(ev_data.get("source") or "desktop_sync"),
+                                                now_sync,
+                                                srv_tid if srv_tid > 0 else None,
+                                            ),
+                                        )
+                                dup = cur.execute(
+                                    "SELECT 1 FROM trades WHERE account = 'real' AND (server_trade_id = ? OR (idempotency_key IS NOT NULL AND idempotency_key = ?))",
+                                    (srv_tid, ev_data.get("idempotency_key")),
+                                ).fetchone()
+                                if not dup:
+                                    cur.execute(
+                                        """INSERT INTO trades
+                                           (ts, trade_date, account, symbol, direction, units, price, cash_delta,
+                                            source, note, decision_id, idempotency_key, server_trade_id, op_id, executed_at)
+                                           VALUES (?, ?, 'real', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                                        (
+                                            str(ev.get("created_at") or now_sync),
+                                            str(ev_data.get("trade_date") or "")[:10],
+                                            sym,
+                                            str(ev_data.get("direction") or "BUY").upper(),
+                                            float(ev_data.get("units") or 0.0),
+                                            float(ev_data.get("price") or 0.0),
+                                            float(ev_data.get("cash_delta") or 0.0),
+                                            str(ev_data.get("source") or "desktop_sync"),
+                                            str(ev_data.get("note") or "desktop_sync"),
+                                            ev_data.get("decision_id"),
+                                            ev_data.get("idempotency_key"),
+                                            srv_tid if srv_tid > 0 else None,
+                                            ev_data.get("op_id"),
+                                            ev_data.get("executed_at"),
+                                        ),
+                                    )
+                            elif ev_type == "CASH_SETTLED":
+                                sids = list(ev_data.get("settlement_ids") or [])
+                                if not sids:
+                                    needs_full_snapshot = True
+                                    break
+                                missing_sid = False
+                                for sid in sids:
+                                    upd = cur.execute(
+                                        """UPDATE cash_settlements SET status = 'settled', settled_at = ?
+                                           WHERE id = ? AND account = 'real' AND status = 'pending'""",
+                                        (now_sync, int(sid)),
+                                    )
+                                    if upd.rowcount != 1:
+                                        missing_sid = True
+                                        break
+                                if missing_sid:
+                                    needs_full_snapshot = True
+                                    break
+                                if "t2_pending_cash_cny" not in ev_data or ev_data.get("t2_pending_cash_cny") is None:
+                                    needs_full_snapshot = True
+                                    break
+                                cur_pending_after = ledger._pending_cash("real")
+                                if abs(cur_pending_after - float(ev_data["t2_pending_cash_cny"])) >= 0.01:
+                                    needs_full_snapshot = True
+                                    break
+                                cur.execute(
+                                    "UPDATE accounts SET cash_cny = ?, version = ?, updated_at = ? WHERE account = 'real'",
+                                    (float(ev_data.get("cash_cny") or 0.0), acct_ver, now_sync),
+                                )
+                            elif ev_type == "CASH_CORRECTED":
+                                cur_pending = ledger._pending_cash("real")
+                                target_pending = float(ev_data.get("t2_pending_cash_cny") or 0.0)
+                                if abs(cur_pending - target_pending) >= 0.01:
+                                    needs_full_snapshot = True
+                                    break
+                                cur.execute(
+                                    "UPDATE accounts SET cash_cny = ?, version = ?, updated_at = ? WHERE account = 'real'",
+                                    (float(ev_data.get("cash_cny") or 0.0), acct_ver, now_sync),
+                                )
+                            elif ev_type in {"HOLDING_ADDED", "HOLDING_METADATA_UPDATED", "HOLDING_UPDATED"}:
+                                sym = str(ev_data.get("symbol") or ev.get("entity_id") or "").upper()
+                                if ev_type == "HOLDING_ADDED":
+                                    cur.execute(
+                                        "DELETE FROM deleted_holdings WHERE account = 'real' AND UPPER(symbol) = ?",
+                                        (sym,),
+                                    )
+                                    cur.execute(
+                                        """INSERT OR IGNORE INTO holdings
+                                           (account, symbol, name, market, sector, industry, units, avg_cost,
+                                            cost_currency, min_lot_size, version)
+                                           VALUES ('real', ?, ?, ?, ?, ?, ?, ?, 'CNY', ?, 1)""",
+                                        (
+                                            sym,
+                                            str(ev_data.get("name") or sym),
+                                            str(ev_data.get("market") or "a").lower(),
+                                            str(ev_data.get("sector") or ""),
+                                            str(ev_data.get("industry") or ""),
+                                            float(ev_data.get("units") or 0.0),
+                                            float(ev_data.get("avg_cost") or 0.0),
+                                            int(ev_data.get("min_lot_size") or 100),
+                                        ),
+                                    )
+                                elif ev_type == "HOLDING_METADATA_UPDATED":
+                                    cur.execute(
+                                        """UPDATE holdings SET name = ?, market = ?, sector = ?, industry = ?, min_lot_size = ?
+                                           WHERE account = 'real' AND UPPER(symbol) = ?""",
+                                        (
+                                            str(ev_data.get("name") or sym),
+                                            str(ev_data.get("market") or "a").lower(),
+                                            str(ev_data.get("sector") or ""),
+                                            str(ev_data.get("industry") or ""),
+                                            int(ev_data.get("min_lot_size") or 100),
+                                            sym,
+                                        ),
+                                    )
+                                else:
+                                    cur.execute(
+                                        "UPDATE holdings SET units = ?, avg_cost = ? WHERE account = 'real' AND UPPER(symbol) = ?",
+                                        (float(ev_data.get("units") or 0.0), float(ev_data.get("avg_cost") or 0.0), sym),
+                                    )
+                                cur.execute(
+                                    "UPDATE accounts SET version = ?, updated_at = ? WHERE account = 'real'",
+                                    (acct_ver, now_sync),
+                                )
+                            elif ev_type == "HOLDING_DELETED":
+                                sym = str(ev_data.get("symbol") or ev.get("entity_id") or "").upper()
+                                cur.execute(
+                                    "DELETE FROM holdings WHERE account = 'real' AND UPPER(symbol) = ?",
+                                    (sym,),
+                                )
+                                cur.execute(
+                                    "INSERT OR REPLACE INTO deleted_holdings (account, symbol, deleted_at) VALUES ('real', ?, ?)",
+                                    (sym, now_sync),
+                                )
+                                cur.execute(
+                                    "UPDATE accounts SET version = ?, updated_at = ? WHERE account = 'real'",
+                                    (acct_ver, now_sync),
+                                )
+                            ev_op_id = str(ev.get("op_id") or "").strip()
+                            if ev_op_id and local_server_id and local_epoch:
+                                cur.execute(
+                                    """UPDATE mobile_outbox
+                                       SET status = 'ACKED', server_seq = ?, updated_at = ?
+                                       WHERE op_id = ?
+                                         AND status IN ('PENDING', 'SENDING')
+                                         AND server_id = ?
+                                         AND ledger_epoch = ?""",
+                                    (seq, now_sync, ev_op_id, local_server_id, local_epoch),
+                                )
+                            latest_acct_ver = acct_ver
+                        last_seq = seq
+                        applied_count += 1
+                    if needs_full_snapshot:
+                        ledger.conn.rollback()
+                        applied_count = 0
+                        last_seq = initial_seq
+                        latest_acct_ver = initial_acct_ver
+                        has_more = False
+                    else:
+                        cur.execute(
+                            "INSERT OR REPLACE INTO sync_metadata (key, value) VALUES ('desktop_last_synced_seq', ?)",
+                            (str(last_seq),),
+                        )
+                        cur.execute(
+                            "INSERT OR REPLACE INTO sync_metadata (key, value) VALUES ('desktop_account_version', ?)",
+                            (str(latest_acct_ver),),
+                        )
+                        cur.execute(
+                            "INSERT OR REPLACE INTO sync_metadata (key, value) VALUES ('desktop_last_synced_at', ?)",
+                            (now_sync,),
+                        )
+                        ledger.conn.commit()
+                except Exception:
+                    ledger.conn.rollback()
+                    raise
+
+            snapshot = None
+            if applied_count > 0 and not needs_full_snapshot:
+                snapshot = _refresh_mobile_config_and_snapshot_after_sync(
+                    ledger, config_meta=payload.get("config_meta")
+                )
+            return json.dumps(
+                {
+                    "success": True,
+                    "needs_full_snapshot": needs_full_snapshot,
+                    "applied_count": applied_count,
+                    "last_synced_seq": last_seq,
+                    "account_version": latest_acct_ver,
+                    "ledger_epoch": local_epoch,
+                    "has_more": has_more,
+                    "snapshot": snapshot,
+                },
+                ensure_ascii=False,
+            )
+        finally:
+            ledger.close()
+    except Exception as exc:
+        log.exception("apply_desktop_sync_events_local failed: %s", exc)
+        return json.dumps({"success": False, "error": str(exc)}, ensure_ascii=False)
+
+
+def update_sync_device_role_local(role: str) -> str:
+    """Persist server-assigned device role ('mobile_readonly' or 'mobile_sync')."""
+    _require_init()
+    role_clean = str(role or "mobile_readonly").strip().lower()
+    if role_clean not in {"mobile_readonly", "mobile_sync", "mobile_rw"}:
+        role_clean = "mobile_readonly"
+    ledger = _open_ledger()
+    try:
+        with ledger._lock:
+            with ledger.conn:
+                ledger.conn.execute(
+                    "INSERT OR REPLACE INTO sync_metadata (key, value) VALUES ('desktop_device_role', ?)",
+                    (role_clean,),
+                )
+        return json.dumps({"success": True, "device_role": role_clean}, ensure_ascii=False)
+    except Exception as exc:
+        return json.dumps({"success": False, "error": str(exc)}, ensure_ascii=False)
+    finally:
+        ledger.close()
+
+
+def get_pending_outbox_local() -> str:
+    """Return queued/conflicted mobile outbox operations ordered by device_seq."""
+    _require_init()
+    ledger = _open_ledger()
+    try:
+        with ledger._lock:
+            kv = _read_sync_kv(ledger.conn)
+            rows = ledger.conn.execute(
+                """SELECT * FROM mobile_outbox
+                   WHERE status IN ('PENDING', 'SENDING', 'CONFLICT', 'INVALID')
+                   ORDER BY device_seq ASC"""
+            ).fetchall()
+        items = []
+        pending_count = 0
+        conflict_count = 0
+        invalid_count = 0
+        for r in rows:
+            st = str(r["status"] or "PENDING")
+            if st in {"PENDING", "SENDING"}:
+                pending_count += 1
+            elif st == "CONFLICT":
+                conflict_count += 1
+            else:
+                invalid_count += 1
+            try:
+                p_obj = json.loads(r["payload_json"] or "{}")
+            except Exception:
+                p_obj = {}
+            items.append(
+                {
+                    "op_id": str(r["op_id"]),
+                    "device_seq": int(r["device_seq"]),
+                    "op_type": str(r["op_type"]),
+                    "base_account_version": int(r["base_account_version"]),
+                    "server_id": str(r["server_id"] or ""),
+                    "ledger_epoch": str(r["ledger_epoch"] or ""),
+                    "payload": p_obj,
+                    "status": st,
+                    "error_code": str(r["error_code"] or ""),
+                    "error_message": str(r["error_message"] or ""),
+                    "retry_count": int(r["retry_count"] or 0),
+                    "created_at": str(r["created_at"] or ""),
+                    "updated_at": str(r["updated_at"] or ""),
+                }
+            )
+        return json.dumps(
+            {
+                "success": True,
+                "ledger_epoch": kv.get("desktop_ledger_epoch", ""),
+                "device_role": kv.get("desktop_device_role", "mobile_readonly"),
+                "pending_count": pending_count,
+                "conflict_count": conflict_count,
+                "invalid_count": invalid_count,
+                "items": items,
+            },
+            ensure_ascii=False,
+        )
+    except Exception as exc:
+        return json.dumps({"success": False, "error": str(exc)}, ensure_ascii=False)
+    finally:
+        ledger.close()
+
+
+def mark_outbox_push_results_local(
+    push_response_json: str,
+    expected_server_id: str = "",
+    expected_ledger_epoch: str = "",
+) -> str:
+    """Update mobile_outbox rows from desktop /api/sync/push batch response atomically."""
+    _require_init()
+    try:
+        resp = json.loads(push_response_json)
+        if not isinstance(resp, dict):
+            raise ValueError("无效的 /api/sync/push 返回载荷")
+        results = list(resp.get("results") or [])
+        now_str = datetime.now(_SHANGHAI_TZ).isoformat(timespec="seconds")
+        ledger = _open_ledger()
+        try:
+            acked = 0
+            conflicts = 0
+            invalid = 0
+            with ledger._lock:
+                ledger.conn.execute("BEGIN IMMEDIATE")
+                try:
+                    cur = ledger.conn.cursor()
+                    kv = _read_sync_kv(ledger.conn)
+                    local_sid = kv.get("desktop_server_id", "").strip()
+                    local_ep = kv.get("desktop_ledger_epoch", "").strip()
+                    exp_sid = str(expected_server_id or "").strip()
+                    exp_ep = str(expected_ledger_epoch or "").strip()
+                    body_sid = str(resp.get("server_id") or "").strip()
+                    body_ep = str(resp.get("ledger_epoch") or "").strip()
+                    if (
+                        not local_sid
+                        or not local_ep
+                        or (exp_sid and exp_sid != local_sid)
+                        or (exp_ep and exp_ep != local_ep)
+                        or (body_sid and body_sid != local_sid)
+                        or (body_ep and body_ep != local_ep)
+                    ):
+                        ledger.conn.rollback()
+                        return json.dumps(
+                            {
+                                "success": False,
+                                "error": "推送结果来源与当前桌面账本身份/世代不匹配，已拒绝更新本地队列",
+                            },
+                            ensure_ascii=False,
+                        )
+                    for item in results:
+                        op_id = str(item.get("op_id") or "").strip()
+                        if not op_id:
+                            continue
+                        st = str(item.get("status") or "").upper()
+                        err_code = str(item.get("error_code") or "")
+                        err_msg = str(item.get("message") or "")
+                        srv_seq = item.get("server_seq")
+                        srv_tid = item.get("server_trade_id")
+                        if st in {"APPLIED", "ALREADY_APPLIED"}:
+                            upd = cur.execute(
+                                """UPDATE mobile_outbox
+                                   SET status = 'ACKED',
+                                       server_seq = COALESCE(?, server_seq),
+                                       server_trade_id = COALESCE(?, server_trade_id),
+                                       error_code = '',
+                                       error_message = '',
+                                       updated_at = ?
+                                   WHERE op_id = ?
+                                     AND server_id = ?
+                                     AND ledger_epoch = ?
+                                     AND status IN ('PENDING', 'SENDING')""",
+                                (srv_seq, srv_tid, now_str, op_id, local_sid, local_ep),
+                            )
+                            acked += upd.rowcount
+                        elif st == "CONFLICT":
+                            upd = cur.execute(
+                                """UPDATE mobile_outbox
+                                   SET status = 'CONFLICT',
+                                       error_code = ?,
+                                       error_message = ?,
+                                       retry_count = COALESCE(retry_count, 0) + 1,
+                                       updated_at = ?
+                                   WHERE op_id = ?
+                                     AND server_id = ?
+                                     AND ledger_epoch = ?
+                                     AND status IN ('PENDING', 'SENDING')""",
+                                (err_code, err_msg, now_str, op_id, local_sid, local_ep),
+                            )
+                            conflicts += upd.rowcount
+                        else:
+                            upd = cur.execute(
+                                """UPDATE mobile_outbox
+                                   SET status = 'INVALID',
+                                       error_code = ?,
+                                       error_message = ?,
+                                       retry_count = COALESCE(retry_count, 0) + 1,
+                                       updated_at = ?
+                                   WHERE op_id = ?
+                                     AND server_id = ?
+                                     AND ledger_epoch = ?
+                                     AND status IN ('PENDING', 'SENDING')""",
+                                (err_code, err_msg, now_str, op_id, local_sid, local_ep),
+                            )
+                            invalid += upd.rowcount
+                    ledger.conn.commit()
+                except Exception:
+                    ledger.conn.rollback()
+                    raise
+            return json.dumps(
+                {
+                    "success": True,
+                    "acked": acked,
+                    "conflicts": conflicts,
+                    "invalid": invalid,
+                },
+                ensure_ascii=False,
+            )
+        finally:
+            ledger.close()
+    except Exception as exc:
+        log.exception("mark_outbox_push_results_local failed: %s", exc)
+        return json.dumps({"success": False, "error": str(exc)}, ensure_ascii=False)
+
+
+def dismiss_outbox_op_local(op_id: str) -> str:
+    """Remove an abandoned/resolved CONFLICT or INVALID operation from mobile_outbox."""
+    _require_init()
+    op_clean = str(op_id or "").strip()
+    if not op_clean:
+        return json.dumps({"success": False, "error": "op_id 不能为空"}, ensure_ascii=False)
+    ledger = _open_ledger()
+    try:
+        with ledger._lock:
+            with ledger.conn:
+                cur = ledger.conn.execute("DELETE FROM mobile_outbox WHERE op_id = ?", (op_clean,))
+        return json.dumps({"success": True, "deleted": cur.rowcount == 1}, ensure_ascii=False)
+    except Exception as exc:
+        return json.dumps({"success": False, "error": str(exc)}, ensure_ascii=False)
+    finally:
+        ledger.close()
+
+
+def retry_outbox_op_local(op_id: str) -> str:
+    """Re-arm a CONFLICT/INVALID operation to PENDING against the currently paired writable desktop ledger."""
+    _require_init()
+    op_clean = str(op_id or "").strip()
+    if not op_clean:
+        return json.dumps({"success": False, "requeued": False, "error": "op_id 不能为空"}, ensure_ascii=False)
+    now_str = datetime.now(_SHANGHAI_TZ).isoformat(timespec="seconds")
+    ledger = _open_ledger()
+    try:
+        with ledger._lock:
+            with ledger.conn:
+                kv = _read_sync_kv(ledger.conn)
+                cur_sid = kv.get("desktop_server_id", "").strip()
+                cur_ep = kv.get("desktop_ledger_epoch", "").strip()
+                cur_role = kv.get("desktop_device_role", "mobile_readonly").strip()
+                if not cur_sid or not cur_ep:
+                    return json.dumps(
+                        {"success": False, "requeued": False, "error": "当前未配对桌面账本，禁止重放离线操作"},
+                        ensure_ascii=False,
+                    )
+                if cur_role not in {"mobile_sync", "mobile_rw"}:
+                    return json.dumps(
+                        {"success": False, "requeued": False, "error": "当前设备为只读镜像，无法重放写入操作"},
+                        ensure_ascii=False,
+                    )
+                row = ledger.conn.execute(
+                    "SELECT server_id, status FROM mobile_outbox WHERE op_id = ?",
+                    (op_clean,),
+                ).fetchone()
+                if row is None:
+                    return json.dumps(
+                        {"success": False, "requeued": False, "error": "未找到对应的离线操作"},
+                        ensure_ascii=False,
+                    )
+                orig_sid = str(row["server_id"] or "").strip()
+                if not orig_sid or orig_sid != cur_sid:
+                    return json.dumps(
+                        {"success": False, "requeued": False, "error": "该操作缺少来源或属于另一台桌面端，禁止跨服务器重放"},
+                        ensure_ascii=False,
+                    )
+                cur_ver = int(kv.get("desktop_account_version") or 1)
+                cur = ledger.conn.execute(
+                    """UPDATE mobile_outbox
+                       SET status = 'PENDING',
+                           base_account_version = ?,
+                           server_id = ?,
+                           ledger_epoch = ?,
+                           error_code = '',
+                           error_message = '',
+                           updated_at = ?
+                       WHERE op_id = ? AND status IN ('CONFLICT', 'INVALID', 'PENDING')""",
+                    (cur_ver, cur_sid, cur_ep, now_str, op_clean),
+                )
+        return json.dumps({"success": True, "requeued": cur.rowcount == 1}, ensure_ascii=False)
+    except Exception as exc:
+        return json.dumps({"success": False, "requeued": False, "error": str(exc)}, ensure_ascii=False)
+    finally:
+        ledger.close()

@@ -69,6 +69,23 @@ object LocalEngineBridge {
         }
     }
 
+    /**
+     * Re-initializes `phone_engine` asynchronously on the single Python worker thread
+     * so settings changes serialize cleanly with in-flight Python tasks.
+     */
+    fun reinitialize(context: Context, onResult: (Result<Unit>) -> Unit = {}) {
+        val appCtx = context.applicationContext
+        executor.execute {
+            try {
+                ensureInitialized(appCtx, force = true)
+                postMain(onResult, Result.success(Unit))
+            } catch (e: Exception) {
+                Log.e(TAG, "LocalEngineBridge reinitialize failed", e)
+                postMain(onResult, Result.failure(e))
+            }
+        }
+    }
+
     private fun <T> postMain(callback: (Result<T>) -> Unit, result: Result<T>) {
         mainHandler.post { callback(result) }
     }
@@ -226,10 +243,11 @@ object LocalEngineBridge {
         name: String,
         sector: String = "",
         market: String = "",
+        opId: String = "",
         onResult: (Result<String>) -> Unit
     ) {
         runEngineTask(context, onResult) { engine ->
-            val rawJson = engine.callAttr("add_to_watchlist_local", symbol, name, sector, market).toString()
+            val rawJson = engine.callAttr("add_to_watchlist_local", symbol, name, sector, market, opId).toString()
             val mapType = object : TypeToken<Map<String, Any>>() {}.type
             val map = gson.fromJson<Map<String, Any>>(rawJson, mapType)
             val success = map["success"] as? Boolean ?: false
@@ -240,9 +258,14 @@ object LocalEngineBridge {
         }
     }
 
-    fun deleteFromWatchlist(context: Context, symbol: String, onResult: (Result<String>) -> Unit) {
+    fun deleteFromWatchlist(
+        context: Context,
+        symbol: String,
+        opId: String = "",
+        onResult: (Result<String>) -> Unit
+    ) {
         runEngineTask(context, onResult) { engine ->
-            val rawJson = engine.callAttr("delete_from_watchlist_local", symbol).toString()
+            val rawJson = engine.callAttr("delete_from_watchlist_local", symbol, opId).toString()
             val mapType = object : TypeToken<Map<String, Any>>() {}.type
             val map = gson.fromJson<Map<String, Any>>(rawJson, mapType)
             val success = map["success"] as? Boolean ?: false
@@ -280,10 +303,21 @@ object LocalEngineBridge {
         units: Double,
         price: Double,
         note: String = "",
+        market: String = "",
+        opId: String = "",
         onResult: (Result<String>) -> Unit
     ) {
         runEngineTask(context, onResult) { engine ->
-            val rawJson = engine.callAttr("execute_trade_local", symbol, direction, units, price, note).toString()
+            val rawJson = engine.callAttr(
+                "execute_trade_local",
+                symbol,
+                direction,
+                units,
+                price,
+                note,
+                market,
+                opId
+            ).toString()
             val mapType = object : TypeToken<Map<String, Any>>() {}.type
             val map = gson.fromJson<Map<String, Any>>(rawJson, mapType)
             val success = map["success"] as? Boolean ?: false
@@ -298,10 +332,22 @@ object LocalEngineBridge {
         context: Context,
         cash: Double,
         t2PendingCash: Double?,
+        opId: String = "",
+        baseAccountVersion: Int? = null,
+        expectedServerId: String = "",
+        expectedLedgerEpoch: String = "",
         onResult: (Result<String>) -> Unit
     ) {
         runEngineTask(context, onResult) { engine ->
-            val rawJson = engine.callAttr("correct_cash_local", cash, t2PendingCash).toString()
+            val rawJson = engine.callAttr(
+                "correct_cash_local",
+                cash,
+                t2PendingCash,
+                opId,
+                baseAccountVersion,
+                expectedServerId,
+                expectedLedgerEpoch
+            ).toString()
             val mapType = object : TypeToken<Map<String, Any>>() {}.type
             val map = gson.fromJson<Map<String, Any>>(rawJson, mapType)
             val success = map["success"] as? Boolean ?: false
@@ -309,6 +355,23 @@ object LocalEngineBridge {
                 throw IllegalStateException(map["error"] as? String ?: "修正现金失败")
             }
             map["message"] as? String ?: "可用现金/待交收现金修正成功"
+        }
+    }
+
+    fun releaseT2Cash(
+        context: Context,
+        opId: String = "",
+        onResult: (Result<String>) -> Unit
+    ) {
+        runEngineTask(context, onResult) { engine ->
+            val rawJson = engine.callAttr("release_t2_cash_local", opId).toString()
+            val mapType = object : TypeToken<Map<String, Any>>() {}.type
+            val map = gson.fromJson<Map<String, Any>>(rawJson, mapType)
+            val success = map["success"] as? Boolean ?: false
+            if (!success) {
+                throw IllegalStateException(map["error"] as? String ?: "释放T+2资金失败")
+            }
+            map["message"] as? String ?: "T+2 资金释放已处理"
         }
     }
 
@@ -349,6 +412,146 @@ object LocalEngineBridge {
         runEngineTask(context, onResult) { engine ->
             val rawJson = engine.callAttr("clear_cache_local", retentionMonths).toString()
             gson.fromJson(rawJson, ConfigResponse::class.java)
+        }
+    }
+
+    fun getSyncState(context: Context, onResult: (Result<LocalSyncStateResponse>) -> Unit) {
+        runEngineTask(context, onResult) { engine ->
+            val rawJson = engine.callAttr("get_sync_state_local").toString()
+            val parsed = gson.fromJson(rawJson, LocalSyncStateResponse::class.java)
+            if (!parsed.success) {
+                throw IllegalStateException(parsed.error ?: "读取本地同步状态失败")
+            }
+            parsed
+        }
+    }
+
+    fun clearSyncMetadata(
+        context: Context,
+        purgeOutbox: Boolean = false,
+        onResult: (Result<Boolean>) -> Unit = {}
+    ) {
+        runEngineTask(context, onResult) { engine ->
+            val rawJson = engine.callAttr("clear_sync_metadata_local", purgeOutbox).toString()
+            val mapType = object : TypeToken<Map<String, Any>>() {}.type
+            val map = gson.fromJson<Map<String, Any>>(rawJson, mapType)
+            map["success"] as? Boolean ?: false
+        }
+    }
+
+    fun installDesktopSyncSnapshot(
+        context: Context,
+        snapshotJson: String,
+        onResult: (Result<LocalSyncApplyResponse>) -> Unit
+    ) {
+        runEngineTask(context, onResult) { engine ->
+            val rawJson = engine.callAttr("install_desktop_sync_snapshot_local", snapshotJson).toString()
+            val parsed = gson.fromJson(rawJson, LocalSyncApplyResponse::class.java)
+            if (!parsed.success) {
+                throw IllegalStateException(parsed.error ?: "安装桌面全量账本快照失败")
+            }
+            parsed
+        }
+    }
+
+    fun applyDesktopSyncEvents(
+        context: Context,
+        pullJson: String,
+        onResult: (Result<LocalSyncApplyResponse>) -> Unit
+    ) {
+        runEngineTask(context, onResult) { engine ->
+            val rawJson = engine.callAttr("apply_desktop_sync_events_local", pullJson).toString()
+            val parsed = gson.fromJson(rawJson, LocalSyncApplyResponse::class.java)
+            if (!parsed.success) {
+                throw IllegalStateException(parsed.error ?: "应用桌面增量同步事件失败")
+            }
+            parsed
+        }
+    }
+
+    fun updateSyncDeviceRole(
+        context: Context,
+        role: String,
+        onResult: (Result<Boolean>) -> Unit = {}
+    ) {
+        runEngineTask(context, onResult) { engine ->
+            val rawJson = engine.callAttr("update_sync_device_role_local", role).toString()
+            val mapType = object : TypeToken<Map<String, Any>>() {}.type
+            val map = gson.fromJson<Map<String, Any>>(rawJson, mapType)
+            map["success"] as? Boolean ?: false
+        }
+    }
+
+    fun installDesktopStrategyMirror(
+        context: Context,
+        mirrorJson: String,
+        onResult: (Result<String>) -> Unit
+    ) {
+        runEngineTask(context, onResult) { engine ->
+            val rawJson = engine.callAttr("install_desktop_strategy_mirror_local", mirrorJson).toString()
+            val mapType = object : TypeToken<Map<String, Any>>() {}.type
+            val map = gson.fromJson<Map<String, Any>>(rawJson, mapType)
+            if (map["success"] as? Boolean != true) {
+                throw IllegalStateException(map["error"] as? String ?: "安装桌面策略镜像失败")
+            }
+            map["mirror_hash"] as? String ?: ""
+        }
+    }
+
+    fun getPendingOutbox(context: Context, onResult: (Result<OutboxSummaryResponse>) -> Unit) {
+        runEngineTask(context, onResult) { engine ->
+            val rawJson = engine.callAttr("get_pending_outbox_local").toString()
+            val parsed = gson.fromJson(rawJson, OutboxSummaryResponse::class.java)
+            if (!parsed.success) {
+                throw IllegalStateException(parsed.error ?: "读取本地待同步队列失败")
+            }
+            parsed
+        }
+    }
+
+    fun markOutboxPushResults(
+        context: Context,
+        pushResponseJson: String,
+        expectedServerId: String = "",
+        expectedLedgerEpoch: String = "",
+        onResult: (Result<OutboxMarkResultResponse>) -> Unit
+    ) {
+        runEngineTask(context, onResult) { engine ->
+            val rawJson = engine.callAttr(
+                "mark_outbox_push_results_local",
+                pushResponseJson,
+                expectedServerId,
+                expectedLedgerEpoch
+            ).toString()
+            val parsed = gson.fromJson(rawJson, OutboxMarkResultResponse::class.java)
+            if (!parsed.success) {
+                throw IllegalStateException(parsed.error ?: "更新推送确认状态失败")
+            }
+            parsed
+        }
+    }
+
+    fun dismissOutboxOp(context: Context, opId: String, onResult: (Result<Boolean>) -> Unit) {
+        runEngineTask(context, onResult) { engine ->
+            val rawJson = engine.callAttr("dismiss_outbox_op_local", opId).toString()
+            val mapType = object : TypeToken<Map<String, Any>>() {}.type
+            val map = gson.fromJson<Map<String, Any>>(rawJson, mapType)
+            if (map["success"] as? Boolean != true) {
+                throw IllegalStateException(map["error"] as? String ?: "移除离线操作失败")
+            }
+            map["deleted"] as? Boolean ?: false
+        }
+    }
+
+    fun retryOutboxOp(context: Context, opId: String, onResult: (Result<Boolean>) -> Unit) {
+        runEngineTask(context, onResult) { engine ->
+            val rawJson = engine.callAttr("retry_outbox_op_local", opId).toString()
+            val mapType = object : TypeToken<Map<String, Any>>() {}.type
+            val map = gson.fromJson<Map<String, Any>>(rawJson, mapType)
+            if (map["success"] as? Boolean != true) {
+                throw IllegalStateException(map["error"] as? String ?: "重试离线操作失败")
+            }
+            map["requeued"] as? Boolean ?: false
         }
     }
 }

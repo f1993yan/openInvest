@@ -16,6 +16,7 @@ import hashlib
 import json
 import logging
 import os
+import secrets
 import sqlite3
 import threading
 import uuid
@@ -39,7 +40,7 @@ DB_PATH = os.path.join(os.path.dirname(__file__), "accounts.db")
 REAL_ACCOUNT = "real"
 COMMITTEE_ACCOUNT = "committee"
 VALID_ACCOUNTS = {REAL_ACCOUNT, COMMITTEE_ACCOUNT}
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 
 @dataclass
@@ -55,6 +56,10 @@ class ExecutedTrade:
     id: Optional[int] = None
     decision_id: Optional[str] = None
     idempotency_key: Optional[str] = None
+    op_id: Optional[str] = None
+    server_trade_id: Optional[int] = None
+    executed_at: Optional[str] = None
+    account_version: Optional[int] = None
 
 
 class AccountLedger:
@@ -94,10 +99,12 @@ class AccountLedger:
                     cash_cny REAL NOT NULL,
                     initial_equity_cny REAL NOT NULL,
                     initialized_from TEXT,
+                    version INTEGER NOT NULL DEFAULT 1,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 )
             """)
+            _ensure_column(cur, "accounts", "version", "INTEGER NOT NULL DEFAULT 1")
             cur.execute("""
                 CREATE TABLE IF NOT EXISTS holdings (
                     account TEXT NOT NULL,
@@ -110,9 +117,11 @@ class AccountLedger:
                     avg_cost REAL NOT NULL,
                     cost_currency TEXT NOT NULL DEFAULT 'CNY',
                     min_lot_size INTEGER NOT NULL DEFAULT 100,
+                    version INTEGER NOT NULL DEFAULT 1,
                     PRIMARY KEY (account, symbol)
                 )
             """)
+            _ensure_column(cur, "holdings", "version", "INTEGER NOT NULL DEFAULT 1")
             cur.execute("""
                 CREATE TABLE IF NOT EXISTS trades (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -129,11 +138,17 @@ class AccountLedger:
                     confidence REAL,
                     note TEXT,
                     decision_id TEXT,
-                    idempotency_key TEXT
+                    idempotency_key TEXT,
+                    server_trade_id INTEGER,
+                    op_id TEXT,
+                    executed_at TEXT
                 )
             """)
             _ensure_column(cur, "trades", "decision_id", "TEXT")
             _ensure_column(cur, "trades", "idempotency_key", "TEXT")
+            _ensure_column(cur, "trades", "server_trade_id", "INTEGER")
+            _ensure_column(cur, "trades", "op_id", "TEXT")
+            _ensure_column(cur, "trades", "executed_at", "TEXT")
             # Non-unique for compatibility with historical duplicate fills.
             cur.execute("CREATE INDEX IF NOT EXISTS idx_trades_account_decision "
                         "ON trades(account, decision_id) WHERE decision_id IS NOT NULL")
@@ -151,6 +166,10 @@ class AccountLedger:
             cur.execute(
                 "CREATE UNIQUE INDEX IF NOT EXISTS idx_trades_idempotency "
                 "ON trades(idempotency_key) WHERE idempotency_key IS NOT NULL"
+            )
+            cur.execute(
+                "CREATE INDEX IF NOT EXISTS idx_trades_op_id "
+                "ON trades(op_id) WHERE op_id IS NOT NULL"
             )
             cur.execute("""
                 CREATE TABLE IF NOT EXISTS decisions (
@@ -189,9 +208,11 @@ class AccountLedger:
                     source TEXT NOT NULL,
                     status TEXT NOT NULL DEFAULT 'pending',
                     created_at TEXT NOT NULL,
-                    settled_at TEXT
+                    settled_at TEXT,
+                    trade_id INTEGER
                 )
             """)
+            _ensure_column(cur, "cash_settlements", "trade_id", "INTEGER")
             cur.execute("""
                 CREATE TABLE IF NOT EXISTS daily_pnl (
                     trade_date TEXT NOT NULL,
@@ -210,9 +231,155 @@ class AccountLedger:
                 )
             """)
             _ensure_column(cur, "daily_pnl", "t2_pending_cash_cny", "REAL NOT NULL DEFAULT 0")
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS deleted_holdings (
+                    account TEXT NOT NULL,
+                    symbol TEXT NOT NULL,
+                    deleted_at TEXT NOT NULL,
+                    PRIMARY KEY (account, symbol)
+                )
+            """)
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS sync_metadata (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                )
+            """)
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS sync_events (
+                    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                    event_id TEXT UNIQUE NOT NULL,
+                    op_id TEXT,
+                    ledger_epoch TEXT NOT NULL,
+                    account TEXT NOT NULL,
+                    event_type TEXT NOT NULL,
+                    entity_id TEXT,
+                    account_version INTEGER NOT NULL,
+                    payload_version INTEGER NOT NULL DEFAULT 1,
+                    payload_json TEXT NOT NULL,
+                    source_device TEXT NOT NULL DEFAULT 'desktop',
+                    created_at TEXT NOT NULL
+                )
+            """)
+            cur.execute(
+                "CREATE INDEX IF NOT EXISTS idx_sync_events_epoch_seq "
+                "ON sync_events(ledger_epoch, seq)"
+            )
+            cur.execute(
+                "CREATE INDEX IF NOT EXISTS idx_sync_events_op_id "
+                "ON sync_events(op_id) WHERE op_id IS NOT NULL"
+            )
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS sync_operations (
+                    op_id TEXT PRIMARY KEY,
+                    device_id TEXT NOT NULL,
+                    request_hash TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    result_json TEXT NOT NULL,
+                    first_event_seq INTEGER,
+                    last_event_seq INTEGER,
+                    processed_at TEXT NOT NULL,
+                    ledger_epoch TEXT NOT NULL DEFAULT ''
+                )
+            """)
+            _ensure_column(cur, "sync_operations", "ledger_epoch", "TEXT NOT NULL DEFAULT ''")
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS sync_devices (
+                    device_id TEXT PRIMARY KEY,
+                    device_name TEXT NOT NULL,
+                    token_hash TEXT NOT NULL,
+                    role TEXT NOT NULL DEFAULT 'mobile_readonly',
+                    status TEXT NOT NULL DEFAULT 'active',
+                    created_at TEXT NOT NULL,
+                    last_seen_at TEXT,
+                    revoked_at TEXT
+                )
+            """)
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS sync_pairing_codes (
+                    code_hash TEXT PRIMARY KEY,
+                    role TEXT NOT NULL DEFAULT 'mobile_readonly',
+                    created_at TEXT NOT NULL,
+                    expires_at TEXT NOT NULL,
+                    used_at TEXT,
+                    used_by_device TEXT
+                )
+            """)
+            self._ensure_sync_metadata(cur)
             self._repair_legacy_unsettled_hk_sells(cur)
             cur.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
             self.conn.commit()
+
+    def _ensure_sync_metadata(self, cur: sqlite3.Cursor, *, rotate_epoch: bool = False) -> tuple[str, str]:
+        row_sid = cur.execute("SELECT value FROM sync_metadata WHERE key = 'server_id'").fetchone()
+        server_id = str(row_sid["value"]) if row_sid else uuid.uuid4().hex
+        if not row_sid:
+            cur.execute(
+                "INSERT OR IGNORE INTO sync_metadata (key, value) VALUES ('server_id', ?)",
+                (server_id,),
+            )
+        row_ep = cur.execute("SELECT value FROM sync_metadata WHERE key = 'ledger_epoch'").fetchone()
+        if rotate_epoch or not row_ep:
+            ledger_epoch = uuid.uuid4().hex
+            cur.execute(
+                "INSERT OR REPLACE INTO sync_metadata (key, value) VALUES ('ledger_epoch', ?)",
+                (ledger_epoch,),
+            )
+        else:
+            ledger_epoch = str(row_ep["value"])
+        row_sv = cur.execute("SELECT value FROM sync_metadata WHERE key = 'schema_version'").fetchone()
+        if not row_sv or str(row_sv["value"]) != str(SCHEMA_VERSION):
+            cur.execute(
+                "INSERT OR REPLACE INTO sync_metadata (key, value) VALUES ('schema_version', ?)",
+                (str(SCHEMA_VERSION),),
+            )
+        return server_id, ledger_epoch
+
+    def _bump_account_version(self, cur: sqlite3.Cursor, account: str, now: str) -> int:
+        cur.execute(
+            "UPDATE accounts SET version = COALESCE(version, 1) + 1, updated_at = ? WHERE account = ?",
+            (now, account),
+        )
+        row = cur.execute("SELECT version FROM accounts WHERE account = ?", (account,)).fetchone()
+        return int(row["version"] if row else 1)
+
+    def _emit_event(
+        self,
+        cur: sqlite3.Cursor,
+        *,
+        account: str,
+        event_type: str,
+        entity_id: Optional[str],
+        account_version: int,
+        payload: Dict[str, Any],
+        op_id: Optional[str] = None,
+        source_device: str = "desktop",
+        ledger_epoch: Optional[str] = None,
+        now: Optional[str] = None,
+    ) -> int:
+        if not ledger_epoch:
+            _, ledger_epoch = self._ensure_sync_metadata(cur)
+        stamp = now or _now()
+        event_id = uuid.uuid4().hex
+        res = cur.execute(
+            """INSERT INTO sync_events
+               (event_id, op_id, ledger_epoch, account, event_type, entity_id,
+                account_version, payload_version, payload_json, source_device, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)""",
+            (
+                event_id,
+                op_id,
+                ledger_epoch,
+                account,
+                event_type,
+                entity_id,
+                int(account_version),
+                json.dumps(payload, ensure_ascii=False, sort_keys=True),
+                source_device,
+                stamp,
+            ),
+        )
+        return int(res.lastrowid)
 
     def initialize_from_monitor_config(self, config: Dict[str, Any], *, reset: bool = False) -> bool:
         """Seed both accounts from current monitor config.
@@ -223,52 +390,85 @@ class AccountLedger:
         with self._lock:
             if not reset and self._has_accounts():
                 return False
-            cur = self.conn.cursor()
-            cur.execute("DELETE FROM daily_pnl")
-            cur.execute("DELETE FROM decisions")
-            cur.execute("DELETE FROM trades")
-            cur.execute("DELETE FROM cash_settlements")
-            cur.execute("DELETE FROM holdings")
-            cur.execute("DELETE FROM accounts")
+            self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur = self.conn.cursor()
+                cur.execute("DELETE FROM daily_pnl")
+                cur.execute("DELETE FROM decisions")
+                cur.execute("DELETE FROM trades")
+                cur.execute("DELETE FROM cash_settlements")
+                cur.execute("DELETE FROM holdings")
+                cur.execute("DELETE FROM accounts")
+                cur.execute("DELETE FROM deleted_holdings")
+                if reset:
+                    cur.execute("DELETE FROM sync_operations")
+                _, ledger_epoch = self._ensure_sync_metadata(cur, rotate_epoch=bool(reset))
 
-            cash = float(config.get("cash", 0) or 0)
-            total_assets = float(config.get("total_assets", 0) or 0)
-            # 基线权益 = 实际播种的 day-0 总值（现金 + 持仓成本市值），
-            # 不是 total_assets。total_assets 是"目标可投资规模"，而播种持仓
-            # 往往只占其中一部分，剩余未投资部分并不等于 cash。若用 total_assets
-            # 当基线，零交易首日就会算出 total_pnl = 播种值 - total_assets 的
-            # 巨额假亏（example config：30000 - 100000 = -70%）。
-            initial_equity = _seed_equity(config)
-            now = _now()
-            source = "jobs/market_monitor_config.json"
-            for account in (REAL_ACCOUNT, COMMITTEE_ACCOUNT):
-                cur.execute(
-                    """INSERT INTO accounts
-                       (account, cash_cny, initial_equity_cny, initialized_from, created_at, updated_at)
-                       VALUES (?, ?, ?, ?, ?, ?)""",
-                    (account, cash, initial_equity, source, now, now),
-                )
-                for stock in list(config.get("holdings", []) or []) + list(config.get("watchlist", []) or []):
-                    avg_cost = float(stock.get("cost", 0) or 0)
-                    units = _seed_units(stock, total_assets)
+                cash = float(config.get("cash", 0) or 0)
+                t2_pending = max(0.0, float(config.get("t2_pending_cash", 0) or 0))
+                total_assets = float(config.get("total_assets", 0) or 0)
+                initial_equity = _seed_equity(config) + t2_pending
+                now = _now()
+                today_iso = date.today().isoformat()
+                source = "jobs/market_monitor_config.json"
+                for account in (REAL_ACCOUNT, COMMITTEE_ACCOUNT):
                     cur.execute(
-                        """INSERT INTO holdings
-                           (account, symbol, name, market, sector, industry, units, avg_cost,
-                            cost_currency, min_lot_size)
-                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'CNY', ?)""",
-                        (
-                            account,
-                            stock.get("symbol", ""),
-                            stock.get("name", ""),
-                            stock.get("market", "a"),
-                            stock.get("sector", ""),
-                            stock.get("industry", ""),
-                            units,
-                            avg_cost,
-                            _min_lot_size(stock),
-                        ),
+                        """INSERT INTO accounts
+                           (account, cash_cny, initial_equity_cny, initialized_from, version, created_at, updated_at)
+                           VALUES (?, ?, ?, ?, 1, ?, ?)""",
+                        (account, cash, initial_equity, source, now, now),
                     )
-            self.conn.commit()
+                    if t2_pending > 0:
+                        settle_date = _settlement_date(today_iso, sessions=2, calendar_code="XHKG")
+                        cur.execute(
+                            """INSERT INTO cash_settlements
+                               (account, symbol, amount_cny, trade_date, settle_date, source, status, created_at)
+                               VALUES (?, 'INITIAL_SEED', ?, ?, ?, 'initial_seed', 'pending', ?)""",
+                            (account, t2_pending, today_iso, settle_date, now),
+                        )
+                    for stock in list(config.get("holdings", []) or []) + list(config.get("watchlist", []) or []):
+                        avg_cost = float(stock.get("cost", 0) or 0)
+                        units = _seed_units(stock, total_assets)
+                        sym_raw = str(stock.get("symbol", "") or "").strip()
+                        mkt_raw = str(stock.get("market") or "").strip().lower()
+                        norm_mkt = "hk" if _is_hk_market(sym_raw, mkt_raw) else (mkt_raw or "a")
+                        cur.execute(
+                            """INSERT INTO holdings
+                               (account, symbol, name, market, sector, industry, units, avg_cost,
+                                cost_currency, min_lot_size, version)
+                               VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'CNY', ?, 1)""",
+                            (
+                                account,
+                                sym_raw,
+                                stock.get("name", ""),
+                                norm_mkt,
+                                stock.get("sector", ""),
+                                stock.get("industry", ""),
+                                units,
+                                avg_cost,
+                                _min_lot_size(stock),
+                            ),
+                        )
+                    self._emit_event(
+                        cur,
+                        account=account,
+                        event_type="LEDGER_EPOCH_RESET",
+                        entity_id=ledger_epoch,
+                        account_version=1,
+                        payload={
+                            "ledger_epoch": ledger_epoch,
+                            "cash_cny": cash,
+                            "t2_pending_cash_cny": t2_pending,
+                            "initial_equity_cny": initial_equity,
+                            "reset": bool(reset),
+                        },
+                        ledger_epoch=ledger_epoch,
+                        now=now,
+                    )
+                self.conn.commit()
+            except Exception:
+                self.conn.rollback()
+                raise
             self.sync_to_config_and_snapshot()
 
             if self._external_sync_enabled:
@@ -281,6 +481,11 @@ class AccountLedger:
             return True
 
     def ensure_initialized(self, config: Dict[str, Any]) -> None:
+        paired_row = self.conn.execute(
+            "SELECT value FROM sync_metadata WHERE key = 'desktop_server_id'"
+        ).fetchone()
+        if paired_row and str(paired_row["value"] or "").strip():
+            return
         self.initialize_from_monitor_config(config, reset=False)
         if _sync_real_from_config_enabled(config):
             self.sync_real_from_monitor_config(config)
@@ -289,68 +494,117 @@ class AccountLedger:
         """Refresh real-account **metadata** from the monitor config.
 
         Real account 的可信源是用户真实成交（apply_user_trade，source=user_explicit），
-        **不是 config**。所以本函数只同步元数据（name/market/sector/industry/min_lot_size）
-        并为 config 新增、real 账户里尚不存在的标的做首次播种；对**已存在**的持仓，
-        units/avg_cost 一律保留（由成交决定），cash 也不再每轮覆盖。
-
-        旧实现每轮用 config 反推值整体覆盖 units/avg_cost/cash，会把用户刚记的真实
-        成交在下一轮监控里抹平 —— holdings/cash 与 trades 历史自相矛盾，且 day_pnl
-        把这种纯账务覆盖当成当日盈亏。docstring 担心的"已建仓位被 optimizer 当成
-        underweight 机械补仓"本质是元数据/新标的缺失，靠"新标的首次播种 + 元数据
-        刷新"即可解决，不需要覆盖已有持仓状态。
+        **不是 config**。对于已删除过的标的（记录在 deleted_holdings）不再从旧 config 复活。
         """
         total_assets = float(config.get("total_assets", 0) or 0)
         now = _now()
         stocks = list(config.get("holdings", []) or []) + list(config.get("watchlist", []) or [])
         with self._lock:
-            existing = {
-                row["symbol"]
-                for row in self.conn.execute(
-                    "SELECT symbol FROM holdings WHERE account = ?", (REAL_ACCOUNT,)
-                ).fetchall()
-            }
-            for stock in stocks:
-                symbol = str(stock.get("symbol", "")).strip()
-                if not symbol:
-                    continue
-                if symbol in existing:
-                    # 已存在：只刷新元数据，保留成交驱动的 units / avg_cost。
-                    self.conn.execute(
-                        """UPDATE holdings SET name = ?, market = ?, sector = ?,
-                             industry = ?, min_lot_size = ?
-                           WHERE account = ? AND symbol = ?""",
+            self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur = self.conn.cursor()
+                existing_rows = {
+                    row["symbol"]: dict(row)
+                    for row in cur.execute(
+                        "SELECT * FROM holdings WHERE account = ?", (REAL_ACCOUNT,)
+                    ).fetchall()
+                }
+                deleted_symbols = {
+                    str(row["symbol"]).strip().upper()
+                    for row in cur.execute(
+                        "SELECT symbol FROM deleted_holdings WHERE account = ?", (REAL_ACCOUNT,)
+                    ).fetchall()
+                }
+                for stock in stocks:
+                    symbol = str(stock.get("symbol", "")).strip()
+                    if not symbol:
+                        continue
+                    sym_upper = symbol.upper()
+                    if symbol in existing_rows:
+                        prev = existing_rows[symbol]
+                        new_name = stock.get("name", symbol)
+                        new_market = stock.get("market", "a")
+                        new_sector = stock.get("sector", "")
+                        new_industry = stock.get("industry", "")
+                        new_lot = _min_lot_size(stock)
+                        if (
+                            prev.get("name") != new_name
+                            or prev.get("market") != new_market
+                            or prev.get("sector") != new_sector
+                            or prev.get("industry") != new_industry
+                            or int(prev.get("min_lot_size") or 100) != int(new_lot)
+                        ):
+                            cur.execute(
+                                """UPDATE holdings SET name = ?, market = ?, sector = ?,
+                                     industry = ?, min_lot_size = ?, version = COALESCE(version, 1) + 1
+                                   WHERE account = ? AND symbol = ?""",
+                                (new_name, new_market, new_sector, new_industry, new_lot, REAL_ACCOUNT, symbol),
+                            )
+                            acct_ver = self._bump_account_version(cur, REAL_ACCOUNT, now)
+                            self._emit_event(
+                                cur,
+                                account=REAL_ACCOUNT,
+                                event_type="HOLDING_METADATA_UPDATED",
+                                entity_id=sym_upper,
+                                account_version=acct_ver,
+                                payload={
+                                    "symbol": sym_upper,
+                                    "name": new_name,
+                                    "market": new_market,
+                                    "sector": new_sector,
+                                    "industry": new_industry,
+                                    "min_lot_size": new_lot,
+                                },
+                                now=now,
+                            )
+                        continue
+                    if sym_upper in deleted_symbols:
+                        # Explicitly deleted symbol must not be resurrected by stale config.
+                        continue
+                    avg_cost = float(stock.get("cost", 0) or 0)
+                    units = _seed_units(stock, total_assets)
+                    mkt_val = "hk" if _is_hk_market(symbol, str(stock.get("market") or "")) else (stock.get("market", "a") or "a")
+                    cur.execute(
+                        """INSERT INTO holdings
+                           (account, symbol, name, market, sector, industry, units, avg_cost,
+                            cost_currency, min_lot_size, version)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'CNY', ?, 1)""",
                         (
-                            stock.get("name", symbol),
-                            stock.get("market", "a"),
-                            stock.get("sector", ""),
-                            stock.get("industry", ""),
-                            _min_lot_size(stock),
                             REAL_ACCOUNT,
                             symbol,
+                            stock.get("name", symbol),
+                            mkt_val,
+                            stock.get("sector", ""),
+                            stock.get("industry", ""),
+                            units,
+                            avg_cost,
+                            _min_lot_size(stock),
                         ),
                     )
-                    continue
-                # 新标的：按 config 首次播种（此后由成交接管）。
-                avg_cost = float(stock.get("cost", 0) or 0)
-                units = _seed_units(stock, total_assets)
-                self.conn.execute(
-                    """INSERT INTO holdings
-                       (account, symbol, name, market, sector, industry, units, avg_cost,
-                        cost_currency, min_lot_size)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'CNY', ?)""",
-                    (
-                        REAL_ACCOUNT,
-                        symbol,
-                        stock.get("name", symbol),
-                        stock.get("market", "a"),
-                        stock.get("sector", ""),
-                        stock.get("industry", ""),
-                        units,
-                        avg_cost,
-                        _min_lot_size(stock),
-                    ),
-                )
-            self.conn.commit()
+                    acct_ver = self._bump_account_version(cur, REAL_ACCOUNT, now)
+                    self._emit_event(
+                        cur,
+                        account=REAL_ACCOUNT,
+                        event_type="HOLDING_ADDED",
+                        entity_id=sym_upper,
+                        account_version=acct_ver,
+                        payload={
+                            "symbol": symbol,
+                            "name": stock.get("name", symbol),
+                            "market": mkt_val,
+                            "sector": stock.get("sector", ""),
+                            "industry": stock.get("industry", ""),
+                            "units": units,
+                            "avg_cost": avg_cost,
+                            "min_lot_size": _min_lot_size(stock),
+                            "source": "config_seed",
+                        },
+                        now=now,
+                    )
+                self.conn.commit()
+            except Exception:
+                self.conn.rollback()
+                raise
 
     def list_holdings(self, account: str) -> List[Dict[str, Any]]:
         _validate_account(account)
@@ -364,7 +618,12 @@ class AccountLedger:
     def account_summary(self, account: str) -> Dict[str, Any]:
         _validate_account(account)
         with self._lock:
-            self.settle_due_cash(account=account)
+            paired_row = self.conn.execute(
+                "SELECT value FROM sync_metadata WHERE key = 'desktop_server_id'"
+            ).fetchone()
+            is_readonly_mirror = bool(paired_row and str(paired_row["value"] or "").strip())
+            if not is_readonly_mirror:
+                self.settle_due_cash(account=account)
             row = self.conn.execute("SELECT * FROM accounts WHERE account = ?", (account,)).fetchone()
             if not row:
                 return {}
@@ -376,45 +635,77 @@ class AccountLedger:
             return out
 
     def settle_due_cash(self, *, account: Optional[str] = None, today: Optional[str] = None) -> float:
-        """Release due HK T+2 settlement cash into available cash.
-
-        ``accounts.cash_cny`` is the only cash allowed for new orders. Pending
-        settlement remains in ``cash_settlements`` until ``settle_date``.
-        """
+        """Release due HK T+2 settlement cash into available cash atomically with sync event."""
         if account is not None:
             _validate_account(account)
         today = today or date.today().isoformat()
         with self._lock:
-            params: List[Any] = [today]
-            where_account = ""
-            if account is not None:
-                where_account = " AND account = ?"
-                params.append(account)
-            rows = self.conn.execute(
-                f"""SELECT id, account, amount_cny FROM cash_settlements
-                    WHERE status = 'pending' AND settle_date <= ?{where_account}""",
-                params,
-            ).fetchall()
-            if not rows:
-                return 0.0
-            now = _now()
-            released = 0.0
-            with self.conn:
+            self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur = self.conn.cursor()
+                params: List[Any] = [today]
+                where_account = ""
+                if account is not None:
+                    where_account = " AND account = ?"
+                    params.append(account)
+                rows = cur.execute(
+                    f"""SELECT id, account, symbol, amount_cny FROM cash_settlements
+                        WHERE status = 'pending' AND settle_date <= ?{where_account}""",
+                    params,
+                ).fetchall()
+                if not rows:
+                    self.conn.rollback()
+                    return 0.0
+                now = _now()
+                released_by_acct: Dict[str, float] = {}
+                settled_ids_by_acct: Dict[str, List[int]] = {}
                 for row in rows:
                     amount = float(row["amount_cny"] or 0)
                     if amount <= 0:
                         continue
-                    claimed = self.conn.execute(
+                    claimed = cur.execute(
                         "UPDATE cash_settlements SET status = 'settled', settled_at = ? WHERE id = ? AND status = 'pending'",
                         (now, row["id"]),
                     )
                     if not claimed.rowcount:
                         continue
-                    self.conn.execute(
+                    acct = str(row["account"])
+                    cur.execute(
                         "UPDATE accounts SET cash_cny = cash_cny + ?, updated_at = ? WHERE account = ?",
-                        (amount, now, row["account"]),
+                        (amount, now, acct),
                     )
-                    released += amount
+                    released_by_acct[acct] = released_by_acct.get(acct, 0.0) + amount
+                    settled_ids_by_acct.setdefault(acct, []).append(int(row["id"]))
+                for acct, amt in released_by_acct.items():
+                    acct_ver = self._bump_account_version(cur, acct, now)
+                    cash_row = cur.execute("SELECT cash_cny FROM accounts WHERE account = ?", (acct,)).fetchone()
+                    new_cash = float(cash_row["cash_cny"] if cash_row else 0.0)
+                    pending_row = cur.execute(
+                        """SELECT COALESCE(SUM(amount_cny), 0) AS total
+                           FROM cash_settlements WHERE account = ? AND status = 'pending'""",
+                        (acct,),
+                    ).fetchone()
+                    new_pending = float(pending_row["total"] if pending_row else 0.0)
+                    self._emit_event(
+                        cur,
+                        account=acct,
+                        event_type="CASH_SETTLED",
+                        entity_id=acct,
+                        account_version=acct_ver,
+                        payload={
+                            "settlement_ids": settled_ids_by_acct.get(acct, []),
+                            "released_cny": round(amt, 4),
+                            "cash_cny": round(new_cash, 4),
+                            "t2_pending_cash_cny": round(new_pending, 4),
+                            "settle_date": today,
+                        },
+                        now=now,
+                    )
+                self.conn.commit()
+            except Exception:
+                self.conn.rollback()
+                raise
+            released = sum(released_by_acct.values())
             if released and account in (REAL_ACCOUNT, None):
                 self.sync_to_config_and_snapshot()
             return released
@@ -456,6 +747,11 @@ class AccountLedger:
         note: str = "",
         decision_id: Optional[str] = None,
         idempotency_key: Optional[str] = None,
+        op_id: Optional[str] = None,
+        executed_at: Optional[str] = None,
+        source_device: str = "desktop",
+        market: Optional[str] = None,
+        expected_epoch: Optional[str] = None,
     ) -> ExecutedTrade:
         """Record a user-confirmed real-account trade."""
         return self._apply_trade(
@@ -469,6 +765,11 @@ class AccountLedger:
             note=note,
             decision_id=decision_id,
             idempotency_key=idempotency_key,
+            op_id=op_id,
+            executed_at=executed_at,
+            source_device=source_device,
+            market_hint=market,
+            expected_epoch=expected_epoch,
             strict=True,
         )
 
@@ -601,61 +902,74 @@ class AccountLedger:
         trade_date = trade_date or date.today().isoformat()
         rows: List[Dict[str, Any]] = []
         with self._lock:
-            for account in (REAL_ACCOUNT, COMMITTEE_ACCOUNT):
-                summary = self.account_summary(account)
-                cash = float(summary.get("cash_cny", 0) or 0)
-                pending_cash = float(summary.get("t2_pending_cash_cny", 0) or 0)
-                initial_equity = float(summary.get("initial_equity_cny", 0) or 0)
-                holdings = self.list_holdings(account)
-                holdings_value = 0.0
-                cost_basis = 0.0
-                used_prices: Dict[str, float] = {}
-                for h in holdings:
-                    units = float(h.get("units", 0) or 0)
-                    if units <= 0:
-                        continue
-                    symbol = h["symbol"]
-                    price = float(prices.get(symbol) or h.get("avg_cost") or 0)
-                    holdings_value += units * price
-                    cost_basis += units * float(h.get("avg_cost", 0) or 0)
-                    used_prices[symbol] = price
-                total_value = cash + pending_cash + holdings_value
-                prev = self.conn.execute(
-                    """SELECT total_value_cny FROM daily_pnl
-                       WHERE account = ? AND trade_date < ?
-                       ORDER BY trade_date DESC LIMIT 1""",
-                    (account, trade_date),
-                ).fetchone()
-                day_pnl = None if prev is None else total_value - float(prev["total_value_cny"])
-                total_pnl = total_value - initial_equity
-                total_pnl_pct = (total_pnl / initial_equity * 100.0) if initial_equity > 0 else 0.0
-                now = _now()
-                self.conn.execute(
-                    """INSERT OR REPLACE INTO daily_pnl
-                       (trade_date, account, total_value_cny, cash_cny, holdings_value_cny,
-                        t2_pending_cash_cny, cost_basis_cny, day_pnl_cny, total_pnl_cny, total_pnl_pct,
-                        prices_json, created_at)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                    (
-                        trade_date, account, total_value, cash, holdings_value, pending_cash,
-                        cost_basis, day_pnl, total_pnl, total_pnl_pct,
-                        json.dumps(used_prices, ensure_ascii=False, sort_keys=True), now,
-                    ),
-                )
-                rows.append({
-                    "trade_date": trade_date,
-                    "account": account,
-                    "total_value_cny": round(total_value, 2),
-                    "cash_cny": round(cash, 2),
-                    "available_cash_cny": round(cash, 2),
-                    "t2_pending_cash_cny": round(pending_cash, 2),
-                    "total_cash_cny": round(cash + pending_cash, 2),
-                    "holdings_value_cny": round(holdings_value, 2),
-                    "day_pnl_cny": None if day_pnl is None else round(day_pnl, 2),
-                    "total_pnl_cny": round(total_pnl, 2),
-                    "total_pnl_pct": round(total_pnl_pct, 4),
-                })
-            self.conn.commit()
+            self.settle_due_cash(account=None)
+            self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur = self.conn.cursor()
+                for account in (REAL_ACCOUNT, COMMITTEE_ACCOUNT):
+                    acct_row = cur.execute("SELECT * FROM accounts WHERE account = ?", (account,)).fetchone()
+                    cash = float(acct_row["cash_cny"] if acct_row else 0)
+                    pending_cash = self._pending_cash(account)
+                    initial_equity = float(acct_row["initial_equity_cny"] if acct_row else 0)
+                    holdings = [
+                        dict(r)
+                        for r in cur.execute(
+                            "SELECT * FROM holdings WHERE account = ? ORDER BY symbol",
+                            (account,),
+                        ).fetchall()
+                    ]
+                    holdings_value = 0.0
+                    cost_basis = 0.0
+                    used_prices: Dict[str, float] = {}
+                    for h in holdings:
+                        units = float(h.get("units", 0) or 0)
+                        if units <= 0:
+                            continue
+                        symbol = h["symbol"]
+                        price = float(prices.get(symbol) or h.get("avg_cost") or 0)
+                        holdings_value += units * price
+                        cost_basis += units * float(h.get("avg_cost", 0) or 0)
+                        used_prices[symbol] = price
+                    total_value = cash + pending_cash + holdings_value
+                    prev = cur.execute(
+                        """SELECT total_value_cny FROM daily_pnl
+                           WHERE account = ? AND trade_date < ?
+                           ORDER BY trade_date DESC LIMIT 1""",
+                        (account, trade_date),
+                    ).fetchone()
+                    day_pnl = None if prev is None else total_value - float(prev["total_value_cny"])
+                    total_pnl = total_value - initial_equity
+                    total_pnl_pct = (total_pnl / initial_equity * 100.0) if initial_equity > 0 else 0.0
+                    now = _now()
+                    cur.execute(
+                        """INSERT OR REPLACE INTO daily_pnl
+                           (trade_date, account, total_value_cny, cash_cny, holdings_value_cny,
+                            t2_pending_cash_cny, cost_basis_cny, day_pnl_cny, total_pnl_cny, total_pnl_pct,
+                            prices_json, created_at)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        (
+                            trade_date, account, total_value, cash, holdings_value, pending_cash,
+                            cost_basis, day_pnl, total_pnl, total_pnl_pct,
+                            json.dumps(used_prices, ensure_ascii=False, sort_keys=True), now,
+                        ),
+                    )
+                    rows.append({
+                        "trade_date": trade_date,
+                        "account": account,
+                        "total_value_cny": round(total_value, 2),
+                        "cash_cny": round(cash, 2),
+                        "available_cash_cny": round(cash, 2),
+                        "t2_pending_cash_cny": round(pending_cash, 2),
+                        "total_cash_cny": round(cash + pending_cash, 2),
+                        "holdings_value_cny": round(holdings_value, 2),
+                        "day_pnl_cny": None if day_pnl is None else round(day_pnl, 2),
+                        "total_pnl_cny": round(total_pnl, 2),
+                        "total_pnl_pct": round(total_pnl_pct, 4),
+                    })
+                self.conn.commit()
+            except Exception:
+                self.conn.rollback()
+                raise
         return rows
 
     def list_daily_pnl(self, account: Optional[str] = None, limit: int = 60) -> List[Dict[str, Any]]:
@@ -761,16 +1075,28 @@ class AccountLedger:
         accepted: bool,
         reason: str = "",
     ) -> bool:
-        """Record an explicit real-account accept/reject response."""
+        """Record an explicit real-account accept/reject response (never downgrades executed decisions)."""
         with self._lock:
-            cur = self.conn.execute(
-                """UPDATE decisions
-                   SET status = ?, response_reason = ?, updated_at = ?
-                   WHERE decision_id = ? AND account = ?""",
-                ("accepted" if accepted else "rejected", reason or None, _now(), decision_id, REAL_ACCOUNT),
-            )
-            self.conn.commit()
-            return cur.rowcount == 1
+            self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur = self.conn.execute(
+                    """UPDATE decisions
+                       SET status = ?, response_reason = ?, updated_at = ?
+                       WHERE decision_id = ? AND account = ?
+                         AND status != 'executed'""",
+                    (
+                        "accepted" if accepted else "rejected",
+                        reason or None,
+                        _now(),
+                        decision_id,
+                        REAL_ACCOUNT,
+                    ),
+                )
+                self.conn.commit()
+                return cur.rowcount == 1
+            except Exception:
+                self.conn.rollback()
+                raise
 
     def record_decision_outcome(
         self,
@@ -854,7 +1180,8 @@ class AccountLedger:
         return self._recorded_trade(row)
 
     @staticmethod
-    def _recorded_trade(row: sqlite3.Row) -> ExecutedTrade:
+    def _recorded_trade(row: sqlite3.Row, *, account_version: Optional[int] = None) -> ExecutedTrade:
+        keys = set(row.keys())
         return ExecutedTrade(
             account=row["account"],
             symbol=row["symbol"],
@@ -867,7 +1194,83 @@ class AccountLedger:
             id=int(row["id"]),
             decision_id=row["decision_id"],
             idempotency_key=row["idempotency_key"],
+            op_id=row["op_id"] if "op_id" in keys else None,
+            server_trade_id=(
+                int(row["server_trade_id"])
+                if ("server_trade_id" in keys and row["server_trade_id"] is not None)
+                else int(row["id"])
+            ),
+            executed_at=row["executed_at"] if "executed_at" in keys else None,
+            account_version=account_version,
         )
+
+    @staticmethod
+    def _canonical_op_hash(op_type: str, account: str, payload: Dict[str, Any]) -> str:
+        import math
+
+        def _num(v: Any, digits: int) -> float:
+            f = float(v)
+            if not math.isfinite(f):
+                raise ValueError("数值字段必须为有限数字")
+            return round(f, digits)
+
+        kind = str(op_type or "").strip().upper()
+        acct = str(account or REAL_ACCOUNT).strip().lower()
+        if kind == "RECORD_MANUAL_FILL":
+            body = {
+                "op_type": "RECORD_MANUAL_FILL",
+                "account": acct,
+                "symbol": str(payload.get("symbol") or "").strip().upper(),
+                "direction": str(payload.get("direction") or "").strip().upper(),
+                "market": str(payload.get("market") or "").strip().lower(),
+                "units": _num(payload.get("units") or 0.0, 6),
+                "price": _num(payload.get("price") or 0.0, 6),
+                "trade_date": str(payload.get("trade_date") or "").strip()[:10],
+                "executed_at": str(payload.get("executed_at") or "").strip(),
+                "note": str(payload.get("note") or ""),
+                "decision_id": str(payload.get("decision_id") or "").strip(),
+                "idempotency_key": str(payload.get("idempotency_key") or "").strip(),
+            }
+        elif kind in {"ADD_WATCHLIST", "ADD_HOLDING"}:
+            sym_u = str(payload.get("symbol") or "").strip().upper()
+            body = {
+                "op_type": "ADD_HOLDING",
+                "account": acct,
+                "symbol": sym_u,
+                "name": str(payload.get("name") or sym_u),
+                "market": "hk" if _is_hk_market(sym_u, str(payload.get("market") or "")) else (str(payload.get("market") or "a").strip().lower() or "a"),
+                "sector": str(payload.get("sector") or ""),
+                "industry": str(payload.get("industry") or payload.get("sector") or ""),
+                "units": _num(payload.get("units") or 0.0, 6),
+                "cost": _num(payload.get("cost") or 0.0, 6),
+                "min_lot_size": int(payload.get("min_lot_size") or (200 if sym_u.startswith("688") else 100)),
+            }
+        elif kind in {"DELETE_WATCHLIST", "DELETE_HOLDING"}:
+            body = {
+                "op_type": "DELETE_HOLDING",
+                "account": acct,
+                "symbol": str(payload.get("symbol") or "").strip().upper(),
+            }
+        elif kind == "CORRECT_CASH":
+            cash_raw = payload.get("cash_cny") if "cash_cny" in payload else payload.get("cash")
+            t2_raw = payload.get("t2_pending_cash_cny") if "t2_pending_cash_cny" in payload else payload.get("t2_pending")
+            body = {
+                "op_type": "CORRECT_CASH",
+                "account": acct,
+                "cash": _num(cash_raw, 4),
+                "t2_pending": _num(t2_raw, 4) if t2_raw is not None else None,
+            }
+        elif kind == "RELEASE_T2_CASH":
+            body = {"op_type": "RELEASE_T2_CASH", "account": acct}
+        else:
+            raise ValueError(f"unsupported op_type: {kind}")
+        return hashlib.sha256(json.dumps(body, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
+
+    def _check_expected_epoch_in_tx(self, cur: sqlite3.Cursor, expected_epoch: Optional[str]) -> str:
+        _, cur_epoch = self._ensure_sync_metadata(cur)
+        if expected_epoch is not None and str(expected_epoch) != str(cur_epoch):
+            raise ValueError(f"ledger_epoch_mismatch:{cur_epoch}")
+        return cur_epoch
 
     def _apply_trade(
         self,
@@ -884,6 +1287,11 @@ class AccountLedger:
         note: str = "",
         decision_id: Optional[str] = None,
         idempotency_key: Optional[str] = None,
+        op_id: Optional[str] = None,
+        executed_at: Optional[str] = None,
+        source_device: str = "desktop",
+        market_hint: Optional[str] = None,
+        expected_epoch: Optional[str] = None,
         strict: bool,
     ) -> ExecutedTrade:
         _validate_account(account)
@@ -894,19 +1302,63 @@ class AccountLedger:
         if units <= 0 or price <= 0:
             raise ValueError("units and price must be positive")
         requested_date = trade_date
-        trade_date = trade_date or date.today().isoformat()
+        trade_date = (trade_date or date.today().isoformat())[:10]
         decision_id = str(decision_id or "").strip() or None
+        op_id = str(op_id or "").strip() or None
         idempotency_key = str(idempotency_key or "").strip() or None
         if account == REAL_ACCOUNT and decision_id and not idempotency_key:
             idempotency_key = f"real:{decision_id}"
+        elif not idempotency_key and op_id:
+            idempotency_key = f"{account}:op:{op_id}"
+        req_hash = self._canonical_op_hash(
+            "RECORD_MANUAL_FILL",
+            account,
+            {
+                "symbol": symbol,
+                "direction": direction,
+                "market": str(market_hint or "").strip().lower(),
+                "units": units,
+                "price": price,
+                "trade_date": requested_date or "",
+                "executed_at": executed_at or "",
+                "note": note or "",
+                "decision_id": decision_id or "",
+                "idempotency_key": idempotency_key or "",
+            },
+        )
+
         with self._lock:
             self.settle_due_cash(account=account)
             self.conn.execute("BEGIN IMMEDIATE")
             try:
+                cur = self.conn.cursor()
+                cur_epoch = self._check_expected_epoch_in_tx(cur, expected_epoch)
+                cur.execute(
+                    "DELETE FROM sync_operations WHERE op_id = ? AND (status != 'APPLIED' OR (TRIM(COALESCE(ledger_epoch, '')) != '' AND TRIM(ledger_epoch) != ?))",
+                    (op_id or "", cur_epoch),
+                )
+                if op_id:
+                    prior_op = cur.execute(
+                        "SELECT * FROM sync_operations WHERE op_id = ?",
+                        (op_id,),
+                    ).fetchone()
+                    if prior_op is not None:
+                        if str(prior_op["request_hash"]) != req_hash:
+                            raise TradeConflict("同一 op_id 携带了不一致的成交内容，拒绝重复记账")
+                        existing_trade = cur.execute(
+                            "SELECT * FROM trades WHERE op_id = ? OR idempotency_key = ? LIMIT 1",
+                            (op_id, idempotency_key),
+                        ).fetchone()
+                        self.conn.commit()
+                        if existing_trade is not None:
+                            return self._recorded_trade(existing_trade)
+                        saved = json.loads(prior_op["result_json"])
+                        return ExecutedTrade(**saved)
+
                 if idempotency_key or decision_id:
                     # BEGIN IMMEDIATE makes the lookup and insertion one operation,
                     # even across desktop/API connections and legacy key formats.
-                    matches = self.conn.execute(
+                    matches = cur.execute(
                         """SELECT * FROM trades WHERE idempotency_key = ?
                            OR (account = ? AND decision_id = ?) LIMIT 2""",
                         (idempotency_key, account, decision_id),
@@ -916,46 +1368,118 @@ class AccountLedger:
                         if (len(matches) != 1 or existing["account"] != account
                                 or existing["decision_id"] != decision_id
                                 or existing["symbol"] != symbol or existing["direction"] != direction
+                                or str(existing["note"] or "") != str(note or "")
+                                or (executed_at and str(existing["executed_at"] or "") != str(executed_at))
                                 or (account == REAL_ACCOUNT and
                                     (existing["units"] != units or existing["price"] != price
                                      or (requested_date and existing["trade_date"] != requested_date)))):
                             raise TradeConflict("该决策或请求已记账，成交信息不一致；请核对原成交，未重复入账")
+                        recorded = self._recorded_trade(existing)
+                        if op_id:
+                            acct_ver_row = cur.execute(
+                                "SELECT version FROM accounts WHERE account = ?",
+                                (account,),
+                            ).fetchone()
+                            cur_ver = int(acct_ver_row["version"] if acct_ver_row else 1)
+                            recorded.account_version = cur_ver
+                            ev_row = cur.execute(
+                                """SELECT MAX(seq) AS s FROM sync_events
+                                   WHERE account = ? AND event_type = 'TRADE_RECORDED' AND entity_id = ?""",
+                                (account, str(existing["id"])),
+                            ).fetchone()
+                            ev_seq_val = int(ev_row["s"]) if ev_row and ev_row["s"] else None
+                            cur.execute(
+                                """INSERT OR IGNORE INTO sync_operations
+                                   (op_id, device_id, request_hash, status, result_json,
+                                    first_event_seq, last_event_seq, processed_at, ledger_epoch)
+                                   VALUES (?, ?, ?, 'APPLIED', ?, ?, ?, ?, ?)""",
+                                (
+                                    op_id,
+                                    source_device,
+                                    req_hash,
+                                    json.dumps(recorded.__dict__, ensure_ascii=False, sort_keys=True),
+                                    ev_seq_val,
+                                    ev_seq_val,
+                                    _now(),
+                                    cur_epoch,
+                                ),
+                            )
                         self.conn.commit()
                         if account == REAL_ACCOUNT:
                             self.sync_to_config_and_snapshot()
-                        return self._recorded_trade(existing)
+                        return recorded
 
-                holding = self._get_holding(account, symbol)
-                if holding is None:
+                if decision_id:
+                    dec_row = cur.execute(
+                        "SELECT account, symbol, verdict FROM decisions WHERE decision_id = ?",
+                        (decision_id,),
+                    ).fetchone()
+                    if dec_row is not None:
+                        dec_sym = str(dec_row["symbol"] or "").strip().upper()
+                        dec_verdict = str(dec_row["verdict"] or "").upper()
+                        if dec_row["account"] != account or dec_sym != symbol:
+                            raise TradeConflict("决策编号与账户或标的不一致，拒绝入账")
+                        if dec_verdict in {"BUY", "ACCUMULATE"} and direction != "BUY":
+                            raise TradeConflict("决策方向为买入，与当前卖出请求冲突")
+                        if dec_verdict in {"SELL", "TRIM"} and direction != "SELL":
+                            raise TradeConflict("决策方向为卖出，与当前买入请求冲突")
+
+                if strict and requested_date:
+                    later_row = cur.execute(
+                        """SELECT trade_date FROM trades
+                           WHERE account = ? AND UPPER(symbol) = ? AND trade_date > ?
+                           ORDER BY trade_date DESC LIMIT 1""",
+                        (account, symbol, trade_date),
+                    ).fetchone()
+                    if later_row is not None:
+                        raise ValueError(
+                            f"禁止乱序跨日补录: 账本已存在 {symbol} 于 {later_row['trade_date']} 的成交，"
+                            f"不可直接按实时持仓录入 {trade_date} 的历史成交"
+                        )
+
+                holding = cur.execute(
+                    "SELECT * FROM holdings WHERE account = ? AND symbol = ?",
+                    (account, symbol),
+                ).fetchone()
+                holding_dict = dict(holding) if holding else None
+                hint_mkt = str(market_hint or "").strip().lower()
+                inferred_mkt = "hk" if _is_hk_market(symbol, hint_mkt) else (hint_mkt or "a")
+                default_lot = 100
+                if holding_dict is None:
                     if direction == "SELL":
                         raise ValueError(f"{account} has no holding for {symbol}")
-                    holding = {
+                    holding_dict = {
                         "account": account,
                         "symbol": symbol,
                         "name": symbol,
-                        "market": "a",
+                        "market": inferred_mkt,
                         "sector": "",
                         "industry": "",
                         "units": 0.0,
                         "avg_cost": price,
                         "cost_currency": "CNY",
-                        "min_lot_size": 100,
+                        "min_lot_size": default_lot,
                     }
-                    self.conn.execute(
+                    cur.execute(
                         """INSERT INTO holdings
                            (account, symbol, name, market, sector, industry, units, avg_cost,
-                            cost_currency, min_lot_size)
-                           VALUES (?, ?, ?, ?, ?, ?, 0, ?, 'CNY', 100)""",
-                        (account, symbol, symbol, "a", "", "", price),
+                            cost_currency, min_lot_size, version)
+                           VALUES (?, ?, ?, ?, ?, ?, 0, ?, 'CNY', ?, 1)""",
+                        (account, symbol, symbol, inferred_mkt, "", "", price, default_lot),
                     )
-                current_units = float(holding.get("units", 0) or 0)
-                current_avg = float(holding.get("avg_cost", 0) or 0)
-                market = str(holding.get("market") or "").strip().lower()
-                account_row = self.conn.execute(
+                cur.execute(
+                    "DELETE FROM deleted_holdings WHERE account = ? AND UPPER(symbol) = ?",
+                    (account, symbol),
+                )
+                current_units = float(holding_dict.get("units", 0) or 0)
+                current_avg = float(holding_dict.get("avg_cost", 0) or 0)
+                market = str(holding_dict.get("market") or "").strip().lower() or inferred_mkt
+                account_row = cur.execute(
                     "SELECT cash_cny FROM accounts WHERE account = ?",
                     (account,),
                 ).fetchone()
                 cash = float(account_row["cash_cny"] if account_row else 0)
+                pending_settlement: Optional[tuple[float, str]] = None
                 if direction == "BUY":
                     cost = units * price
                     if cost > cash + 1e-6:
@@ -994,41 +1518,124 @@ class AccountLedger:
                         cash_delta = 0.0
                         settle_date = _settlement_date(trade_date, sessions=2, calendar_code="XHKG")
                         note = _append_note(note, f"hk_t2_pending_cny={proceeds:.2f};settle_date={settle_date}")
-                        self.conn.execute(
-                            """INSERT INTO cash_settlements
-                               (account, symbol, amount_cny, trade_date, settle_date, source, status, created_at)
-                               VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)""",
-                            (account, symbol, proceeds, trade_date, settle_date, source, _now()),
-                        )
+                        pending_settlement = (proceeds, settle_date)
                     else:
                         cash_delta = proceeds
                 new_cash = cash + cash_delta
                 now = _now()
-                self.conn.execute(
+                exec_stamp = executed_at or now
+                cur.execute(
+                    """UPDATE holdings
+                       SET units = ?, avg_cost = ?, version = COALESCE(version, 1) + 1
+                       WHERE account = ? AND symbol = ?""",
+                    (new_units, new_avg, account, symbol),
+                )
+                cur.execute(
                     "UPDATE accounts SET cash_cny = ?, updated_at = ? WHERE account = ?",
                     (new_cash, now, account),
                 )
-                self.conn.execute(
-                    "UPDATE holdings SET units = ?, avg_cost = ? WHERE account = ? AND symbol = ?",
-                    (new_units, new_avg, account, symbol),
-                )
-                cur = self.conn.execute(
+                acct_ver = self._bump_account_version(cur, account, now)
+                cur.execute(
                     """INSERT INTO trades
                        (ts, trade_date, account, symbol, direction, units, price, cash_delta,
-                        source, verdict, confidence, note, decision_id, idempotency_key)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        source, verdict, confidence, note, decision_id, idempotency_key,
+                        server_trade_id, op_id, executed_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)""",
                     (
                         now, trade_date, account, symbol, direction, units, price, cash_delta,
                         source, verdict, confidence, note, decision_id, idempotency_key,
+                        op_id, exec_stamp,
                     ),
                 )
                 trade_id = int(cur.lastrowid)
+                cur.execute(
+                    "UPDATE trades SET server_trade_id = ? WHERE id = ?",
+                    (trade_id, trade_id),
+                )
+                settlement_id: Optional[int] = None
+                if pending_settlement is not None:
+                    proceeds_val, settle_date_val = pending_settlement
+                    cur.execute(
+                        """INSERT INTO cash_settlements
+                           (account, symbol, amount_cny, trade_date, settle_date, source, status, created_at, trade_id)
+                           VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)""",
+                        (account, symbol, proceeds_val, trade_date, settle_date_val, source, now, trade_id),
+                    )
+                    settlement_id = int(cur.lastrowid)
                 if decision_id:
-                    self.conn.execute(
+                    cur.execute(
                         """UPDATE decisions
                            SET status = 'executed', executed_trade_id = ?, updated_at = ?
                            WHERE decision_id = ? AND account = ?""",
                         (trade_id, now, decision_id, account),
+                    )
+                t2_now = self._pending_cash(account)
+                ev_seq = self._emit_event(
+                    cur,
+                    account=account,
+                    event_type="TRADE_RECORDED",
+                    entity_id=str(trade_id),
+                    account_version=acct_ver,
+                    payload={
+                        "trade_id": trade_id,
+                        "server_trade_id": trade_id,
+                        "op_id": op_id,
+                        "symbol": symbol,
+                        "market": market,
+                        "direction": direction,
+                        "units": units,
+                        "price": price,
+                        "cash_delta": cash_delta,
+                        "trade_date": trade_date,
+                        "executed_at": exec_stamp,
+                        "source": source,
+                        "note": note,
+                        "decision_id": decision_id,
+                        "idempotency_key": idempotency_key,
+                        "new_units": new_units,
+                        "new_avg_cost": new_avg,
+                        "new_cash_cny": new_cash,
+                        "t2_pending_cash_cny": t2_now,
+                        "settlement_id": settlement_id,
+                        "settle_date": pending_settlement[1] if pending_settlement else None,
+                    },
+                    op_id=op_id,
+                    source_device=source_device,
+                    now=now,
+                )
+                trade_obj = ExecutedTrade(
+                    account=account,
+                    symbol=symbol,
+                    direction=direction,
+                    units=units,
+                    price=price,
+                    cash_delta=cash_delta,
+                    source=source,
+                    note=note,
+                    id=trade_id,
+                    decision_id=decision_id,
+                    idempotency_key=idempotency_key,
+                    op_id=op_id,
+                    server_trade_id=trade_id,
+                    executed_at=exec_stamp,
+                    account_version=acct_ver,
+                )
+                if op_id:
+                    cur.execute(
+                        """INSERT INTO sync_operations
+                           (op_id, device_id, request_hash, status, result_json,
+                            first_event_seq, last_event_seq, processed_at, ledger_epoch)
+                           VALUES (?, ?, ?, 'APPLIED', ?, ?, ?, ?, ?)""",
+                        (
+                            op_id,
+                            source_device,
+                            req_hash,
+                            json.dumps(trade_obj.__dict__, ensure_ascii=False, sort_keys=True),
+                            ev_seq,
+                            ev_seq,
+                            now,
+                            cur_epoch,
+                        ),
                     )
                 self.conn.commit()
             except Exception:
@@ -1037,19 +1644,7 @@ class AccountLedger:
 
         if account == REAL_ACCOUNT:
             self.sync_to_config_and_snapshot()
-        return ExecutedTrade(
-            account=account,
-            symbol=symbol,
-            direction=direction,
-            units=units,
-            price=price,
-            cash_delta=cash_delta,
-            source=source,
-            note=note,
-            id=trade_id,
-            decision_id=decision_id,
-            idempotency_key=idempotency_key,
-        )
+        return trade_obj
 
     def _pending_cash(self, account: str) -> float:
         row = self.conn.execute(
@@ -1154,24 +1749,132 @@ class AccountLedger:
         units: float,
         cost: float,
         min_lot_size: int = 100,
+        *,
+        op_id: Optional[str] = None,
+        source_device: str = "desktop",
+        expected_epoch: Optional[str] = None,
     ) -> bool:
         _validate_account(account)
         symbol = symbol.strip().upper()
+        mkt_norm = "hk" if _is_hk_market(symbol, market) else (str(market or "a").strip().lower() or "a")
         with self._lock:
-            existing = self.conn.execute(
-                "SELECT 1 FROM holdings WHERE account = ? AND UPPER(symbol) = ?",
-                (account, symbol),
-            ).fetchone()
-            if existing:
-                return False
-            self.conn.execute(
-                """INSERT INTO holdings
-                   (account, symbol, name, market, sector, industry, units, avg_cost,
-                    cost_currency, min_lot_size)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'CNY', ?)""",
-                (account, symbol, name, market, sector, industry, units, cost, min_lot_size),
+            now = _now()
+            op_id_clean = str(op_id or "").strip() or None
+            req_hash = self._canonical_op_hash(
+                "ADD_HOLDING",
+                account,
+                {
+                    "symbol": symbol,
+                    "name": name,
+                    "market": mkt_norm,
+                    "sector": sector,
+                    "industry": industry,
+                    "units": units,
+                    "cost": cost,
+                    "min_lot_size": min_lot_size,
+                },
             )
-            self.conn.commit()
+            self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur = self.conn.cursor()
+                cur_epoch = self._check_expected_epoch_in_tx(cur, expected_epoch)
+                if op_id_clean:
+                    cur.execute(
+                        "DELETE FROM sync_operations WHERE op_id = ? AND TRIM(COALESCE(ledger_epoch, '')) != '' AND TRIM(ledger_epoch) != ?",
+                        (op_id_clean, cur_epoch),
+                    )
+                    prior = cur.execute(
+                        "SELECT * FROM sync_operations WHERE op_id = ?",
+                        (op_id_clean,),
+                    ).fetchone()
+                    if prior is not None:
+                        if str(prior["request_hash"]) != req_hash:
+                            raise TradeConflict("同一 op_id 携带了不一致的新增标的内容")
+                        self.conn.commit()
+                        saved = json.loads(prior["result_json"])
+                        return bool(saved.get("added", True))
+                existing = cur.execute(
+                    "SELECT 1 FROM holdings WHERE account = ? AND UPPER(symbol) = ?",
+                    (account, symbol),
+                ).fetchone()
+                if existing:
+                    if op_id_clean:
+                        acct_row = cur.execute(
+                            "SELECT version FROM accounts WHERE account = ?",
+                            (account,),
+                        ).fetchone()
+                        cur_ver = int(acct_row["version"] if acct_row else 1)
+                        cur.execute(
+                            """INSERT INTO sync_operations
+                               (op_id, device_id, request_hash, status, result_json,
+                                first_event_seq, last_event_seq, processed_at, ledger_epoch)
+                               VALUES (?, ?, ?, 'APPLIED', ?, NULL, NULL, ?, ?)""",
+                            (
+                                op_id_clean,
+                                source_device,
+                                req_hash,
+                                json.dumps({"added": False, "account_version": cur_ver}, sort_keys=True),
+                                now,
+                                cur_epoch,
+                            ),
+                        )
+                        self.conn.commit()
+                    else:
+                        self.conn.rollback()
+                    return False
+                cur.execute(
+                    "DELETE FROM deleted_holdings WHERE account = ? AND UPPER(symbol) = ?",
+                    (account, symbol),
+                )
+                cur.execute(
+                    """INSERT INTO holdings
+                       (account, symbol, name, market, sector, industry, units, avg_cost,
+                        cost_currency, min_lot_size, version)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'CNY', ?, 1)""",
+                    (account, symbol, name, mkt_norm, sector, industry, units, cost, min_lot_size),
+                )
+                acct_ver = self._bump_account_version(cur, account, now)
+                ev_seq = self._emit_event(
+                    cur,
+                    account=account,
+                    event_type="HOLDING_ADDED",
+                    entity_id=symbol,
+                    account_version=acct_ver,
+                    payload={
+                        "symbol": symbol,
+                        "name": name,
+                        "market": mkt_norm,
+                        "sector": sector,
+                        "industry": industry,
+                        "units": float(units),
+                        "avg_cost": float(cost),
+                        "min_lot_size": int(min_lot_size),
+                    },
+                    op_id=op_id_clean,
+                    source_device=source_device,
+                    now=now,
+                )
+                if op_id_clean:
+                    cur.execute(
+                        """INSERT INTO sync_operations
+                           (op_id, device_id, request_hash, status, result_json,
+                            first_event_seq, last_event_seq, processed_at, ledger_epoch)
+                           VALUES (?, ?, ?, 'APPLIED', ?, ?, ?, ?, ?)""",
+                        (
+                            op_id_clean,
+                            source_device,
+                            req_hash,
+                            json.dumps({"added": True, "account_version": acct_ver, "server_seq": ev_seq}, sort_keys=True),
+                            ev_seq,
+                            ev_seq,
+                            now,
+                            cur_epoch,
+                        ),
+                    )
+                self.conn.commit()
+            except Exception:
+                self.conn.rollback()
+                raise
             if account == REAL_ACCOUNT:
                 self.sync_to_config_and_snapshot()
             if self._external_sync_enabled:
@@ -1185,6 +1888,10 @@ class AccountLedger:
         units: float,
         cost: float,
         is_tracking_only: bool = False,
+        *,
+        expected_version: Optional[int] = None,
+        op_id: Optional[str] = None,
+        source_device: str = "desktop",
     ) -> bool:
         _validate_account(account)
         symbol = symbol.strip().upper()
@@ -1192,66 +1899,452 @@ class AccountLedger:
             units = 0.0
             cost = 0.0
         with self._lock:
-            existing = self.conn.execute(
-                "SELECT 1 FROM holdings WHERE account = ? AND UPPER(symbol) = ?",
-                (account, symbol),
-            ).fetchone()
-            if not existing:
-                return False
-            self.conn.execute(
-                "UPDATE holdings SET units = ?, avg_cost = ? WHERE account = ? AND UPPER(symbol) = ?",
-                (units, cost, account, symbol),
-            )
-            self.conn.commit()
+            now = _now()
+            self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur = self.conn.cursor()
+                existing = cur.execute(
+                    "SELECT version, units, avg_cost FROM holdings WHERE account = ? AND UPPER(symbol) = ?",
+                    (account, symbol),
+                ).fetchone()
+                if not existing:
+                    self.conn.rollback()
+                    return False
+                cur_h_ver = int(existing["version"] or 1)
+                if expected_version is not None and cur_h_ver != int(expected_version):
+                    raise TradeConflict(f"{symbol} 持仓版本已变更 ({cur_h_ver} != {expected_version})，请刷新后重试")
+                cur.execute(
+                    """UPDATE holdings
+                       SET units = ?, avg_cost = ?, version = COALESCE(version, 1) + 1
+                       WHERE account = ? AND UPPER(symbol) = ?""",
+                    (units, cost, account, symbol),
+                )
+                acct_ver = self._bump_account_version(cur, account, now)
+                self._emit_event(
+                    cur,
+                    account=account,
+                    event_type="HOLDING_UPDATED",
+                    entity_id=symbol,
+                    account_version=acct_ver,
+                    payload={
+                        "symbol": symbol,
+                        "units": float(units),
+                        "avg_cost": float(cost),
+                        "is_tracking_only": bool(is_tracking_only),
+                        "holding_version": cur_h_ver + 1,
+                    },
+                    op_id=op_id,
+                    source_device=source_device,
+                    now=now,
+                )
+                self.conn.commit()
+            except Exception:
+                self.conn.rollback()
+                raise
             if account == REAL_ACCOUNT:
                 self.sync_to_config_and_snapshot()
             return True
 
-    def delete_holding(self, account: str, symbol: str) -> bool:
+    def delete_holding(
+        self,
+        account: str,
+        symbol: str,
+        *,
+        expected_version: Optional[int] = None,
+        expected_account_version: Optional[int] = None,
+        allow_nonzero: bool = False,
+        op_id: Optional[str] = None,
+        source_device: str = "desktop",
+        expected_epoch: Optional[str] = None,
+    ) -> bool:
         _validate_account(account)
         symbol = symbol.strip().upper()
+        op_id_clean = str(op_id or "").strip() or None
+        req_hash = self._canonical_op_hash("DELETE_HOLDING", account, {"symbol": symbol})
         with self._lock:
-            existing = self.conn.execute(
-                "SELECT 1 FROM holdings WHERE account = ? AND UPPER(symbol) = ?",
-                (account, symbol),
-            ).fetchone()
-            if not existing:
-                return False
-            self.conn.execute(
-                "DELETE FROM holdings WHERE account = ? AND UPPER(symbol) = ?",
-                (account, symbol),
-            )
-            self.conn.commit()
+            now = _now()
+            self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur = self.conn.cursor()
+                cur_epoch = self._check_expected_epoch_in_tx(cur, expected_epoch)
+                if op_id_clean:
+                    cur.execute(
+                        "DELETE FROM sync_operations WHERE op_id = ? AND TRIM(COALESCE(ledger_epoch, '')) != '' AND TRIM(ledger_epoch) != ?",
+                        (op_id_clean, cur_epoch),
+                    )
+                    prior = cur.execute(
+                        "SELECT * FROM sync_operations WHERE op_id = ?",
+                        (op_id_clean,),
+                    ).fetchone()
+                    if prior is not None:
+                        if str(prior["request_hash"]) != req_hash:
+                            raise TradeConflict("同一 op_id 携带了不一致的删除标的内容")
+                        self.conn.commit()
+                        saved = json.loads(prior["result_json"])
+                        return bool(saved.get("deleted", False))
+                acct_row = cur.execute(
+                    "SELECT version FROM accounts WHERE account = ?",
+                    (account,),
+                ).fetchone()
+                cur_acct_ver = int(acct_row["version"] if acct_row else 1)
+                if expected_account_version is not None and cur_acct_ver != int(expected_account_version):
+                    raise TradeConflict(f"账户版本已变更 ({cur_acct_ver} != {expected_account_version})，请先刷新后删除")
+                existing = cur.execute(
+                    "SELECT units, version FROM holdings WHERE account = ? AND UPPER(symbol) = ?",
+                    (account, symbol),
+                ).fetchone()
+                if not existing:
+                    if op_id_clean:
+                        cur.execute(
+                            """INSERT INTO sync_operations
+                               (op_id, device_id, request_hash, status, result_json,
+                                first_event_seq, last_event_seq, processed_at, ledger_epoch)
+                               VALUES (?, ?, ?, 'APPLIED', ?, NULL, NULL, ?, ?)""",
+                            (
+                                op_id_clean,
+                                source_device,
+                                req_hash,
+                                json.dumps({"deleted": False, "account_version": cur_acct_ver}, sort_keys=True),
+                                now,
+                                cur_epoch,
+                            ),
+                        )
+                        self.conn.commit()
+                    else:
+                        self.conn.rollback()
+                    return False
+                cur_units = float(existing["units"] or 0.0)
+                cur_h_ver = int(existing["version"] or 1)
+                if not allow_nonzero and cur_units > 1e-6:
+                    raise ValueError(f"{symbol} 当前持有 {cur_units:.0f} 股，不能删除持仓标的")
+                if expected_version is not None and cur_h_ver != int(expected_version):
+                    raise TradeConflict(f"{symbol} 持仓版本已变更 ({cur_h_ver} != {expected_version})，请刷新后重试")
+                cur.execute(
+                    "DELETE FROM holdings WHERE account = ? AND UPPER(symbol) = ?",
+                    (account, symbol),
+                )
+                cur.execute(
+                    "INSERT OR REPLACE INTO deleted_holdings (account, symbol, deleted_at) VALUES (?, ?, ?)",
+                    (account, symbol, now),
+                )
+                acct_ver = self._bump_account_version(cur, account, now)
+                ev_seq = self._emit_event(
+                    cur,
+                    account=account,
+                    event_type="HOLDING_DELETED",
+                    entity_id=symbol,
+                    account_version=acct_ver,
+                    payload={"symbol": symbol},
+                    op_id=op_id_clean,
+                    source_device=source_device,
+                    now=now,
+                )
+                if op_id_clean:
+                    cur.execute(
+                        """INSERT INTO sync_operations
+                           (op_id, device_id, request_hash, status, result_json,
+                            first_event_seq, last_event_seq, processed_at, ledger_epoch)
+                           VALUES (?, ?, ?, 'APPLIED', ?, ?, ?, ?, ?)""",
+                        (
+                            op_id_clean,
+                            source_device,
+                            req_hash,
+                            json.dumps({"deleted": True, "account_version": acct_ver, "server_seq": ev_seq}, sort_keys=True),
+                            ev_seq,
+                            ev_seq,
+                            now,
+                            cur_epoch,
+                        ),
+                    )
+                self.conn.commit()
+            except Exception:
+                self.conn.rollback()
+                raise
             if account == REAL_ACCOUNT:
                 self.sync_to_config_and_snapshot()
             return True
 
-    def correct_cash(self, account: str, cash: float, t2_pending: Optional[float] = None) -> None:
-        """Directly correct available cash and optionally T+2 pending cash in the ledger."""
+    def correct_cash(
+        self,
+        account: str,
+        cash: float,
+        t2_pending: Optional[float] = None,
+        *,
+        expected_version: Optional[int] = None,
+        op_id: Optional[str] = None,
+        source_device: str = "desktop",
+        expected_epoch: Optional[str] = None,
+    ) -> None:
+        """Directly correct available cash and optionally adjust T+2 pending cash without wiping valid due dates."""
         _validate_account(account)
+        if float(cash) < 0:
+            raise ValueError("cash cannot be negative")
+        if t2_pending is not None and float(t2_pending) < 0:
+            raise ValueError("t2_pending cannot be negative")
+        op_id_clean = str(op_id or "").strip() or None
+        req_hash = self._canonical_op_hash(
+            "CORRECT_CASH",
+            account,
+            {"cash": cash, "t2_pending": t2_pending},
+        )
         with self._lock:
             now = _now()
-            self.conn.execute(
-                "UPDATE accounts SET cash_cny = ?, updated_at = ? WHERE account = ?",
-                (cash, now, account),
-            )
-            if t2_pending is not None:
-                self.conn.execute(
-                    "DELETE FROM cash_settlements WHERE account = ? AND status = 'pending'",
-                    (account,),
-                )
-                if t2_pending > 0:
-                    today = date.today().isoformat()
-                    settle_date = _settlement_date(today, sessions=2, calendar_code="XHKG")
-                    self.conn.execute(
-                        """INSERT INTO cash_settlements
-                           (account, symbol, amount_cny, trade_date, settle_date, source, status, created_at)
-                           VALUES (?, 'CASH_CORRECTION', ?, ?, ?, 'cash_correction', 'pending', ?)""",
-                        (account, t2_pending, today, settle_date, now),
+            self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur = self.conn.cursor()
+                cur_epoch = self._check_expected_epoch_in_tx(cur, expected_epoch)
+                if op_id_clean:
+                    cur.execute(
+                        "DELETE FROM sync_operations WHERE op_id = ? AND TRIM(COALESCE(ledger_epoch, '')) != '' AND TRIM(ledger_epoch) != ?",
+                        (op_id_clean, cur_epoch),
                     )
-            self.conn.commit()
+                    prior = cur.execute(
+                        "SELECT * FROM sync_operations WHERE op_id = ?",
+                        (op_id_clean,),
+                    ).fetchone()
+                    if prior is not None:
+                        if str(prior["request_hash"]) != req_hash:
+                            raise TradeConflict("同一 op_id 携带了不一致的资金修正内容")
+                        self.conn.commit()
+                        return
+                acct_row = cur.execute(
+                    "SELECT version, cash_cny FROM accounts WHERE account = ?",
+                    (account,),
+                ).fetchone()
+                if acct_row is None:
+                    raise ValueError(f"account {account} does not exist")
+                cur_ver = int(acct_row["version"] or 1)
+                if expected_version is not None and cur_ver != int(expected_version):
+                    raise TradeConflict(f"账户版本已变更 ({cur_ver} != {expected_version})，请先刷新资金")
+                cur.execute(
+                    "UPDATE accounts SET cash_cny = ?, updated_at = ? WHERE account = ?",
+                    (float(cash), now, account),
+                )
+                if t2_pending is not None:
+                    target_t2 = float(t2_pending)
+                    cur_pending_rows = cur.execute(
+                        """SELECT id, amount_cny FROM cash_settlements
+                           WHERE account = ? AND status = 'pending'
+                           ORDER BY settle_date ASC, id ASC""",
+                        (account,),
+                    ).fetchall()
+                    cur_pending_total = sum(float(r["amount_cny"] or 0.0) for r in cur_pending_rows)
+                    diff = target_t2 - cur_pending_total
+                    if abs(diff) >= 0.01:
+                        today = date.today().isoformat()
+                        if target_t2 <= 1e-6:
+                            cur.execute(
+                                "UPDATE cash_settlements SET status = 'cleared', settled_at = ? WHERE account = ? AND status = 'pending'",
+                                (now, account),
+                            )
+                        elif diff > 0:
+                            settle_date = _settlement_date(today, sessions=2, calendar_code="XHKG")
+                            cur.execute(
+                                """INSERT INTO cash_settlements
+                                   (account, symbol, amount_cny, trade_date, settle_date, source, status, created_at)
+                                   VALUES (?, 'CASH_CORRECTION', ?, ?, ?, 'cash_correction', 'pending', ?)""",
+                                (account, round(diff, 4), today, settle_date, now),
+                            )
+                        else:
+                            # Trim only the reduced amount from newest pending settlements while preserving earlier dates.
+                            to_reduce = -diff
+                            for r in reversed(cur_pending_rows):
+                                if to_reduce <= 1e-6:
+                                    break
+                                amt = float(r["amount_cny"] or 0.0)
+                                if amt <= to_reduce + 1e-6:
+                                    cur.execute(
+                                        "UPDATE cash_settlements SET status = 'cleared', settled_at = ? WHERE id = ?",
+                                        (now, r["id"]),
+                                    )
+                                    to_reduce -= amt
+                                else:
+                                    cur.execute(
+                                        "UPDATE cash_settlements SET amount_cny = ? WHERE id = ?",
+                                        (round(amt - to_reduce, 4), r["id"]),
+                                    )
+                                    to_reduce = 0.0
+                final_pending = self._pending_cash(account)
+                acct_ver = self._bump_account_version(cur, account, now)
+                ev_seq = self._emit_event(
+                    cur,
+                    account=account,
+                    event_type="CASH_CORRECTED",
+                    entity_id=account,
+                    account_version=acct_ver,
+                    payload={
+                        "cash_cny": float(cash),
+                        "t2_pending_cash_cny": round(final_pending, 4),
+                    },
+                    op_id=op_id_clean,
+                    source_device=source_device,
+                    now=now,
+                )
+                if op_id_clean:
+                    cur.execute(
+                        """INSERT INTO sync_operations
+                           (op_id, device_id, request_hash, status, result_json,
+                            first_event_seq, last_event_seq, processed_at, ledger_epoch)
+                           VALUES (?, ?, ?, 'APPLIED', ?, ?, ?, ?, ?)""",
+                        (
+                            op_id_clean,
+                            source_device,
+                            req_hash,
+                            json.dumps(
+                                {
+                                    "cash_cny": round(float(cash), 4),
+                                    "t2_pending_cash_cny": round(final_pending, 4),
+                                    "account_version": acct_ver,
+                                    "server_seq": ev_seq,
+                                },
+                                sort_keys=True,
+                            ),
+                            ev_seq,
+                            ev_seq,
+                            now,
+                            cur_epoch,
+                        ),
+                    )
+                self.conn.commit()
+            except Exception:
+                self.conn.rollback()
+                raise
             if account == REAL_ACCOUNT:
                 self.sync_to_config_and_snapshot()
+
+    def release_pending_t2_cash(
+        self,
+        account: str = REAL_ACCOUNT,
+        *,
+        expected_version: Optional[int] = None,
+        op_id: Optional[str] = None,
+        source_device: str = "desktop",
+        expected_epoch: Optional[str] = None,
+    ) -> float:
+        """Explicitly release all pending T+2 settlement cash into available cash atomically."""
+        _validate_account(account)
+        op_id_clean = str(op_id or "").strip() or None
+        req_hash = self._canonical_op_hash("RELEASE_T2_CASH", account, {})
+        with self._lock:
+            now = _now()
+            today = date.today().isoformat()
+            self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur = self.conn.cursor()
+                cur_epoch = self._check_expected_epoch_in_tx(cur, expected_epoch)
+                if op_id_clean:
+                    cur.execute(
+                        "DELETE FROM sync_operations WHERE op_id = ? AND TRIM(COALESCE(ledger_epoch, '')) != '' AND TRIM(ledger_epoch) != ?",
+                        (op_id_clean, cur_epoch),
+                    )
+                    prior = cur.execute(
+                        "SELECT * FROM sync_operations WHERE op_id = ?",
+                        (op_id_clean,),
+                    ).fetchone()
+                    if prior is not None:
+                        if str(prior["request_hash"]) != req_hash:
+                            raise TradeConflict("同一 op_id 携带了不一致的 T+2 释放请求")
+                        self.conn.commit()
+                        saved = json.loads(prior["result_json"])
+                        return float(saved.get("released_cny") or 0.0)
+                acct_row = cur.execute(
+                    "SELECT version, cash_cny FROM accounts WHERE account = ?",
+                    (account,),
+                ).fetchone()
+                if acct_row is None:
+                    raise ValueError(f"account {account} does not exist")
+                cur_ver = int(acct_row["version"] or 1)
+                if expected_version is not None and cur_ver != int(expected_version):
+                    raise TradeConflict(f"账户版本已变更 ({cur_ver} != {expected_version})，请先刷新再释放 T+2 资金")
+                pending_rows = cur.execute(
+                    """SELECT id, amount_cny FROM cash_settlements
+                       WHERE account = ? AND status = 'pending'
+                       ORDER BY settle_date ASC, id ASC""",
+                    (account,),
+                ).fetchall()
+                sids = [int(r["id"]) for r in pending_rows]
+                released_amt = round(sum(float(r["amount_cny"] or 0.0) for r in pending_rows), 4)
+                if not sids or released_amt <= 1e-6:
+                    if op_id_clean:
+                        cur.execute(
+                            """INSERT INTO sync_operations
+                               (op_id, device_id, request_hash, status, result_json,
+                                first_event_seq, last_event_seq, processed_at, ledger_epoch)
+                               VALUES (?, ?, ?, 'APPLIED', ?, NULL, NULL, ?, ?)""",
+                            (
+                                op_id_clean,
+                                source_device,
+                                req_hash,
+                                json.dumps({"released_cny": 0.0, "account_version": cur_ver}, sort_keys=True),
+                                now,
+                                cur_epoch,
+                            ),
+                        )
+                        self.conn.commit()
+                    else:
+                        self.conn.rollback()
+                    return 0.0
+                for sid in sids:
+                    cur.execute(
+                        "UPDATE cash_settlements SET status = 'settled', settled_at = ? WHERE id = ?",
+                        (now, sid),
+                    )
+                cur.execute(
+                    "UPDATE accounts SET cash_cny = cash_cny + ?, updated_at = ? WHERE account = ?",
+                    (released_amt, now, account),
+                )
+                acct_ver = self._bump_account_version(cur, account, now)
+                cash_after = cur.execute("SELECT cash_cny FROM accounts WHERE account = ?", (account,)).fetchone()
+                new_cash = float(cash_after["cash_cny"] if cash_after else 0.0)
+                ev_seq = self._emit_event(
+                    cur,
+                    account=account,
+                    event_type="CASH_SETTLED",
+                    entity_id=account,
+                    account_version=acct_ver,
+                    payload={
+                        "settlement_ids": sids,
+                        "released_cny": released_amt,
+                        "cash_cny": round(new_cash, 4),
+                        "t2_pending_cash_cny": 0.0,
+                        "settle_date": today,
+                    },
+                    op_id=op_id_clean,
+                    source_device=source_device,
+                    now=now,
+                )
+                if op_id_clean:
+                    cur.execute(
+                        """INSERT INTO sync_operations
+                           (op_id, device_id, request_hash, status, result_json,
+                            first_event_seq, last_event_seq, processed_at, ledger_epoch)
+                           VALUES (?, ?, ?, 'APPLIED', ?, ?, ?, ?, ?)""",
+                        (
+                            op_id_clean,
+                            source_device,
+                            req_hash,
+                            json.dumps(
+                                {
+                                    "released_cny": released_amt,
+                                    "cash_cny": round(new_cash, 4),
+                                    "account_version": acct_ver,
+                                    "server_seq": ev_seq,
+                                },
+                                sort_keys=True,
+                            ),
+                            ev_seq,
+                            ev_seq,
+                            now,
+                            cur_epoch,
+                        ),
+                    )
+                self.conn.commit()
+            except Exception:
+                self.conn.rollback()
+                raise
+            if account == REAL_ACCOUNT:
+                self.sync_to_config_and_snapshot()
+            return released_amt
 
     def sync_to_config_and_snapshot(self) -> None:
         """Sync real account cash, pending cash, holdings, and watchlist to config and snapshot."""
@@ -1281,13 +2374,14 @@ class AccountLedger:
             # Read a single committed SQLite version without triggering settlement.
             with self.conn:
                 self.conn.execute("BEGIN")
-                balance = self.conn.execute("SELECT cash_cny FROM accounts WHERE account = ?",
+                balance = self.conn.execute("SELECT cash_cny, initialized_from FROM accounts WHERE account = ?",
                                             (REAL_ACCOUNT,)).fetchone()
                 if balance is None:
                     return
                 config["cash"] = round(balance["cash_cny"], 2)
                 config["t2_pending_cash"] = round(self._pending_cash(REAL_ACCOUNT), 2)
                 ledger_holdings = self.list_holdings(REAL_ACCOUNT)
+                is_desktop_mirror = str(balance["initialized_from"] or "") == "desktop_sync"
 
             # Create map of existing config details (holdings & watchlist) to preserve target_position_pct, sector_source, etc.
             existing_details = {}
@@ -1331,7 +2425,7 @@ class AccountLedger:
             # 说明账本尚未同步完成（例如 import_monitor_config 后台任务还在排队），
             # 保留配置中的持仓/自选数据，仅同步现金字段，防止竞态覆盖。
             if not new_holdings and not new_watchlist:
-                if config.get("holdings") or config.get("watchlist"):
+                if not is_desktop_mirror and (config.get("holdings") or config.get("watchlist")):
                     # 账本空、配置非空 → 保留配置数据
                     pass
                 else:
@@ -1350,18 +2444,56 @@ class AccountLedger:
             # refresh account-backed fields.
             snapshot = json.loads(snapshot_path.read_text(encoding="utf-8")) if snapshot_path.exists() else None
             if snapshot is None or (ledger_holdings and not snapshot.get("rows")):
-                from scripts.monitor_window_services import _snapshot_from_config
+                try:
+                    from scripts.monitor_window_services import _snapshot_from_config
 
-                snapshot = _snapshot_from_config(config, {}, config_path, "实时同步账本数据")
+                    snapshot = _snapshot_from_config(config, {}, config_path, "实时同步账本数据")
+                except ImportError:
+                    snapshot = {
+                        "version": 1,
+                        "generated_at": datetime.now().isoformat(timespec="seconds"),
+                        "round_time": "sync",
+                        "message": "实时同步账本数据",
+                        "counts": {"symbols": len(ledger_holdings), "action_required": 0, "errors": 0},
+                        "rows": [
+                            {
+                                "symbol": h["symbol"],
+                                "name": h.get("name") or h["symbol"],
+                                "market": h.get("market") or "a",
+                                "sector": h.get("sector") or "",
+                                "industry": h.get("industry") or "",
+                                "min_lot_size": int(h.get("min_lot_size") or 100),
+                                "units": round(float(h.get("units") or 0.0), 4),
+                                "is_holding": float(h.get("units") or 0.0) > 0,
+                                "cost": float(h.get("avg_cost") or 0.0) if float(h.get("units") or 0.0) > 0 else 0.0,
+                                "position_pct": (
+                                    round((float(h.get("units") or 0.0) * float(h.get("avg_cost") or 0.0)) / total_assets * 100.0, 4)
+                                    if total_assets > 0 else 0.0
+                                ),
+                                "price": {
+                                    "current": float(h.get("avg_cost") or 0.0),
+                                    "prev_close": float(h.get("avg_cost") or 0.0),
+                                    "change_pct": 0.0,
+                                },
+                                "state": "monitoring",
+                                "success": True,
+                            }
+                            for h in ledger_holdings
+                        ],
+                    }
             else:
                 holding_by_symbol = {
                     str(h["symbol"]).strip().upper(): h
                     for h in ledger_holdings
                 }
+                filtered_rows = []
                 for row in snapshot.get("rows") or []:
                     sym = str(row.get("symbol") or "").strip().upper()
                     holding = holding_by_symbol.get(sym)
                     if not holding:
+                        if holding_by_symbol or is_desktop_mirror:
+                            continue
+                        filtered_rows.append(row)
                         continue
                     units = float(holding.get("units") or 0.0)
                     avg_cost = float(holding.get("avg_cost") or 0.0)
@@ -1373,12 +2505,13 @@ class AccountLedger:
                     row["sector"] = holding.get("sector") or row.get("sector", "")
                     row["industry"] = holding.get("industry") or row.get("industry", "")
                     row["min_lot_size"] = int(holding.get("min_lot_size") or row.get("min_lot_size") or 100)
+                    filtered_rows.append(row)
+                snapshot["rows"] = filtered_rows
                 counts = dict(snapshot.get("counts") or {})
-                rows = list(snapshot.get("rows") or [])
                 counts.update({
-                    "symbols": len(rows),
-                    "action_required": sum(1 for row in rows if row.get("state") == "action_required"),
-                    "errors": sum(1 for row in rows if not row.get("success", True)),
+                    "symbols": len(filtered_rows),
+                    "action_required": sum(1 for row in filtered_rows if row.get("state") == "action_required"),
+                    "errors": sum(1 for row in filtered_rows if not row.get("success", True)),
                 })
                 snapshot["counts"] = counts
                 snapshot["generated_at"] = datetime.now().isoformat(timespec="seconds")
@@ -1395,6 +2528,752 @@ class AccountLedger:
             except Exception:
                 pass
             atomic_write_json(snapshot_path, snapshot)
+
+    # ==========================================
+    # Phase 1A: Consistent Read Snapshots & Device Pairing
+    # ==========================================
+
+    @staticmethod
+    def _hash_secret(secret: str) -> str:
+        return hashlib.sha256(str(secret or "").encode("utf-8")).hexdigest()
+
+    def create_pairing_code(self, *, ttl_seconds: int = 300, role: str = "mobile_sync") -> Dict[str, Any]:
+        """Create a single-use short-lived pairing code for binding an Android client."""
+        raw_code = f"{secrets.randbelow(900000) + 100000}"
+        code_hash = self._hash_secret(raw_code)
+        now_dt = datetime.now(timezone.utc)
+        expires_dt = now_dt + timedelta(seconds=max(60, int(ttl_seconds)))
+        now_str = now_dt.isoformat(timespec="seconds")
+        exp_str = expires_dt.isoformat(timespec="seconds")
+        with self._lock:
+            self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur = self.conn.cursor()
+                cur.execute("DELETE FROM sync_pairing_codes WHERE expires_at <= ? OR used_at IS NOT NULL", (now_str,))
+                cur.execute(
+                    """INSERT INTO sync_pairing_codes (code_hash, role, created_at, expires_at)
+                       VALUES (?, ?, ?, ?)""",
+                    (code_hash, role, now_str, exp_str),
+                )
+                server_id, ledger_epoch = self._ensure_sync_metadata(cur)
+                self.conn.commit()
+                return {
+                    "pairing_code": raw_code,
+                    "expires_at": exp_str,
+                    "role": role,
+                    "server_id": server_id,
+                    "ledger_epoch": ledger_epoch,
+                }
+            except Exception:
+                self.conn.rollback()
+                raise
+
+    def pair_device(
+        self,
+        pairing_code: str,
+        *,
+        device_name: str,
+        device_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Redeem a single-use pairing code for a per-device 32-byte bearer token."""
+        code_clean = str(pairing_code or "").strip()
+        if not code_clean:
+            raise ValueError("pairing_code is required")
+        code_hash = self._hash_secret(code_clean)
+        dev_id = str(device_id or "").strip() or f"dev_{uuid.uuid4().hex[:16]}"
+        dev_name = str(device_name or "android-device").strip()[:80]
+        raw_token = secrets.token_urlsafe(32)
+        token_hash = self._hash_secret(raw_token)
+        now_dt = datetime.now(timezone.utc)
+        now_str = now_dt.isoformat(timespec="seconds")
+        with self._lock:
+            self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur = self.conn.cursor()
+                row = cur.execute(
+                    "SELECT * FROM sync_pairing_codes WHERE code_hash = ?",
+                    (code_hash,),
+                ).fetchone()
+                if row is None or row["used_at"] is not None:
+                    raise PermissionError("Invalid or already used pairing code")
+                exp_raw = str(row["expires_at"] or "")
+                try:
+                    exp_dt = datetime.fromisoformat(exp_raw)
+                    if exp_dt.tzinfo is None:
+                        exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+                    else:
+                        exp_dt = exp_dt.astimezone(timezone.utc)
+                except ValueError:
+                    exp_dt = datetime.min.replace(tzinfo=timezone.utc)
+                if exp_dt <= now_dt:
+                    raise PermissionError("Pairing code has expired")
+                claimed = cur.execute(
+                    """UPDATE sync_pairing_codes
+                       SET used_at = ?, used_by_device = ?
+                       WHERE code_hash = ? AND used_at IS NULL""",
+                    (now_str, dev_id, code_hash),
+                )
+                if claimed.rowcount != 1:
+                    raise PermissionError("Pairing code already consumed")
+                role = str(row["role"] or "mobile_readonly")
+                cur.execute(
+                    """INSERT INTO sync_devices
+                       (device_id, device_name, token_hash, role, status, created_at, last_seen_at, revoked_at)
+                       VALUES (?, ?, ?, ?, 'active', ?, ?, NULL)
+                       ON CONFLICT(device_id) DO UPDATE SET
+                         device_name = excluded.device_name,
+                         token_hash = excluded.token_hash,
+                         role = excluded.role,
+                         status = 'active',
+                         last_seen_at = excluded.last_seen_at,
+                         revoked_at = NULL""",
+                    (dev_id, dev_name, token_hash, role, now_str, now_str),
+                )
+                server_id, ledger_epoch = self._ensure_sync_metadata(cur)
+                self.conn.commit()
+                return {
+                    "device_id": dev_id,
+                    "device_name": dev_name,
+                    "device_token": raw_token,
+                    "role": role,
+                    "server_id": server_id,
+                    "ledger_epoch": ledger_epoch,
+                    "paired_at": now_str,
+                }
+            except Exception:
+                self.conn.rollback()
+                raise
+
+    def authenticate_device(self, raw_token: str) -> Optional[Dict[str, Any]]:
+        """Validate a device bearer token. Returns status metadata or None."""
+        tok = str(raw_token or "").strip()
+        if not tok:
+            return None
+        token_hash = self._hash_secret(tok)
+        now_str = _now()
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT * FROM sync_devices WHERE token_hash = ?",
+                (token_hash,),
+            ).fetchone()
+            if row is None:
+                return None
+            info = dict(row)
+            if info.get("status") == "active":
+                with self.conn:
+                    self.conn.execute(
+                        "UPDATE sync_devices SET last_seen_at = ? WHERE device_id = ?",
+                        (now_str, info["device_id"]),
+                    )
+            return info
+
+    def list_devices(self) -> List[Dict[str, Any]]:
+        with self._lock:
+            rows = self.conn.execute(
+                """SELECT device_id, device_name, role, status, created_at, last_seen_at, revoked_at
+                   FROM sync_devices ORDER BY created_at DESC"""
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_device_state(self, device_id: str) -> Optional[Dict[str, Any]]:
+        """Lightweight read of active status & role for connected WebSocket streams."""
+        dev_id = str(device_id or "").strip()
+        if not dev_id:
+            return None
+        with self._lock:
+            row = self.conn.execute(
+                """SELECT device_id, role, status
+                   FROM sync_devices WHERE device_id = ?""",
+                (dev_id,),
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    def revoke_device(self, device_id: str) -> bool:
+        now_str = _now()
+        with self._lock:
+            with self.conn:
+                cur = self.conn.execute(
+                    """UPDATE sync_devices
+                       SET status = 'revoked', revoked_at = ?
+                       WHERE device_id = ? AND status = 'active'""",
+                    (now_str, device_id),
+                )
+            return cur.rowcount == 1
+
+    def set_device_role(self, device_id: str, role: str) -> bool:
+        """Promote or demote a paired device between mobile_readonly and mobile_sync."""
+        if role not in {"mobile_readonly", "mobile_sync", "mobile_rw"}:
+            raise ValueError(f"unsupported device role: {role}")
+        with self._lock:
+            with self.conn:
+                cur = self.conn.execute(
+                    "UPDATE sync_devices SET role = ? WHERE device_id = ? AND status = 'active'",
+                    (role, device_id),
+                )
+            return cur.rowcount == 1
+
+    def apply_sync_push_batch(
+        self,
+        *,
+        device_id: str,
+        ledger_epoch: Optional[str],
+        operations: List[Dict[str, Any]],
+    ) -> Dict[str, Any]:
+        """Execute a batch of mobile outbox operations against the authoritative desktop ledger."""
+        import math
+
+        with self._lock:
+            with self.conn:
+                cur = self.conn.cursor()
+                server_id, desktop_epoch = self._ensure_sync_metadata(cur)
+        req_epoch = str(ledger_epoch or "").strip()
+        if not req_epoch or req_epoch != str(desktop_epoch):
+            raise ValueError(f"ledger_epoch_mismatch:{desktop_epoch}")
+
+        results: List[Dict[str, Any]] = []
+        for raw_op in operations:
+            op_id = ""
+            try:
+                if not isinstance(raw_op, dict):
+                    raise ValueError("operation must be a dict")
+                op_id = str(raw_op.get("op_id") or "").strip()
+                op_type = str(raw_op.get("op_type") or raw_op.get("type") or "").strip().upper()
+                if "account" in raw_op:
+                    if not isinstance(raw_op["account"], str):
+                        raise ValueError("account must be a string")
+                    account = raw_op["account"].strip().lower()
+                else:
+                    account = REAL_ACCOUNT
+                base_ver_raw = raw_op.get("base_account_version")
+                if base_ver_raw is not None:
+                    if type(base_ver_raw) is not int:
+                        raise ValueError("base_account_version must be an integer")
+                    base_ver = base_ver_raw
+                else:
+                    base_ver = None
+                payload = raw_op.get("payload")
+                if payload is None:
+                    payload = {}
+                if not op_id or not op_type or not isinstance(payload, dict) or account != REAL_ACCOUNT:
+                    results.append(
+                        {
+                            "op_id": op_id,
+                            "status": "INVALID_PAYLOAD",
+                            "error_code": "INVALID_PAYLOAD",
+                            "message": "无效的同步操作格式或不允许写入非 real 账户",
+                        }
+                    )
+                    continue
+
+                # Validate ADD_WATCHLIST min_lot_size BEFORE idempotency check (reject 0, False, floats)
+                if op_type == "ADD_WATCHLIST" and "min_lot_size" in payload and payload["min_lot_size"] is not None:
+                    lot_chk = payload["min_lot_size"]
+                    if type(lot_chk) is not int or lot_chk < 1:
+                        results.append(
+                            {
+                                "op_id": op_id,
+                                "status": "INVALID_PAYLOAD",
+                                "error_code": "INVALID_PAYLOAD",
+                                "message": "min_lot_size 必须为正整数",
+                            }
+                        )
+                        continue
+
+                # Mandatory positive base_account_version guard BEFORE idempotency check
+                if op_type in {"CORRECT_CASH", "RELEASE_T2_CASH", "DELETE_WATCHLIST"} and (base_ver is None or base_ver <= 0):
+                    results.append(
+                        {
+                            "op_id": op_id,
+                            "status": "INVALID_PAYLOAD",
+                            "error_code": "INVALID_PAYLOAD",
+                            "message": f"{op_type} 必须携带有效的正整数 base_account_version",
+                        }
+                    )
+                    continue
+
+                # Strict epoch-scoped idempotency check (reject blank/whitespace-only legacy epochs)
+                with self._lock:
+                    existing_any = self.conn.execute(
+                        "SELECT * FROM sync_operations WHERE op_id = ?",
+                        (op_id,),
+                    ).fetchone()
+                existing_op = None
+                if existing_any is not None:
+                    row_ep = str(existing_any["ledger_epoch"] or "").strip()
+                    if not row_ep:
+                        results.append(
+                            {
+                                "op_id": op_id,
+                                "status": "CONFLICT",
+                                "error_code": "EPOCH_MISMATCH",
+                                "message": "检测到旧版本迁移且缺少账本世代来源的历史操作记录，请人工核对后再决定是否重试",
+                            }
+                        )
+                        continue
+                    if row_ep == req_epoch:
+                        existing_op = existing_any
+                if existing_op is not None:
+                    saved_res = json.loads(existing_op["result_json"] or "{}")
+                    try:
+                        hash_payload = dict(payload)
+                        if op_type == "RECORD_MANUAL_FILL":
+                            sym_u = str(payload.get("symbol") or "").strip().upper()
+                            dec_u = str(payload.get("decision_id") or "").strip()
+                            idem_u = str(payload.get("idempotency_key") or "").strip()
+                            if not idem_u and dec_u:
+                                idem_u = f"real:{dec_u}"
+                            elif not idem_u:
+                                idem_u = f"real:op:{op_id}"
+                            hash_payload = {
+                                **payload,
+                                "symbol": sym_u,
+                                "market": str(payload.get("market") or "").strip().lower(),
+                                "note": str(payload.get("note") or ""),
+                                "idempotency_key": idem_u,
+                            }
+                        exp_hash = self._canonical_op_hash(op_type, REAL_ACCOUNT, hash_payload)
+                    except Exception:
+                        exp_hash = ""
+                    if exp_hash != str(existing_op["request_hash"]):
+                        results.append(
+                            {
+                                "op_id": op_id,
+                                "status": "CONFLICT",
+                                "error_code": "IDEMPOTENCY_MISMATCH",
+                                "message": "同一 op_id 携带了不同操作内容，请核对账本",
+                            }
+                        )
+                        continue
+                    results.append(
+                        {
+                            "op_id": op_id,
+                            "status": "ALREADY_APPLIED",
+                            "server_seq": existing_op["last_event_seq"],
+                            "account_version": saved_res.get("account_version"),
+                            "server_trade_id": saved_res.get("server_trade_id") or saved_res.get("id"),
+                            "message": "该操作已幂等确认",
+                        }
+                    )
+                    continue
+
+                if op_type == "RECORD_MANUAL_FILL":
+                    sym = str(payload.get("symbol") or "").strip().upper()
+                    direction = str(payload.get("direction") or "").strip().upper()
+                    units_val = float(payload.get("units"))
+                    price_val = float(payload.get("price"))
+                    if (
+                        not sym
+                        or direction not in {"BUY", "SELL"}
+                        or not math.isfinite(units_val)
+                        or not math.isfinite(price_val)
+                        or units_val <= 0
+                        or price_val <= 0
+                    ):
+                        results.append(
+                            {
+                                "op_id": op_id,
+                                "status": "INVALID_PAYLOAD",
+                                "error_code": "INVALID_PAYLOAD",
+                                "message": "无效的标的、买卖方向、数量或价格",
+                            }
+                        )
+                        continue
+                    t_date_raw = str(payload.get("trade_date") or "").strip()[:10] or None
+                    max_tid_row = self.conn.execute(
+                        "SELECT COALESCE(MAX(id), 0) AS m FROM trades WHERE account = ?",
+                        (REAL_ACCOUNT,),
+                    ).fetchone()
+                    max_tid_before = int(max_tid_row["m"]) if max_tid_row else 0
+                    trade = self.apply_user_trade(
+                        symbol=sym,
+                        direction=direction,
+                        units=units_val,
+                        price=price_val,
+                        trade_date=t_date_raw,
+                        note=str(payload.get("note") or ""),
+                        decision_id=str(payload.get("decision_id") or "").strip() or None,
+                        idempotency_key=str(payload.get("idempotency_key") or "").strip() or None,
+                        op_id=op_id,
+                        executed_at=str(payload.get("executed_at") or "").strip() or None,
+                        source_device=device_id,
+                        market=str(payload.get("market") or "").strip() or None,
+                        expected_epoch=req_epoch,
+                    )
+                    srv_tid = int(trade.server_trade_id or trade.id or 0)
+                    was_dedup = srv_tid > 0 and srv_tid <= max_tid_before
+                    op_row = self.conn.execute(
+                        "SELECT last_event_seq FROM sync_operations WHERE op_id = ?",
+                        (op_id,),
+                    ).fetchone()
+                    results.append(
+                        {
+                            "op_id": op_id,
+                            "status": "ALREADY_APPLIED" if was_dedup else "APPLIED",
+                            "server_seq": int(op_row["last_event_seq"]) if op_row and op_row["last_event_seq"] else None,
+                            "account_version": trade.account_version,
+                            "server_trade_id": trade.server_trade_id or trade.id,
+                            "message": f"{sym} {direction} 已入桌面权威账本",
+                        }
+                    )
+                elif op_type == "ADD_WATCHLIST":
+                    sym = str(payload.get("symbol") or "").strip().upper()
+                    if not sym:
+                        results.append(
+                            {
+                                "op_id": op_id,
+                                "status": "INVALID_PAYLOAD",
+                                "error_code": "INVALID_PAYLOAD",
+                                "message": "自选股代码不能为空",
+                            }
+                        )
+                        continue
+                    min_lot_raw = payload.get("min_lot_size")
+                    if min_lot_raw is not None:
+                        if type(min_lot_raw) is not int or min_lot_raw < 1:
+                            results.append(
+                                {
+                                    "op_id": op_id,
+                                    "status": "INVALID_PAYLOAD",
+                                    "error_code": "INVALID_PAYLOAD",
+                                    "message": "min_lot_size 必须为正整数",
+                                }
+                            )
+                            continue
+                        min_lot_val = min_lot_raw
+                    else:
+                        min_lot_val = 200 if sym.startswith("688") else 100
+                    self.add_holding(
+                        REAL_ACCOUNT,
+                        sym,
+                        str(payload.get("name") or sym),
+                        str(payload.get("market") or "a"),
+                        str(payload.get("sector") or ""),
+                        str(payload.get("industry") or payload.get("sector") or ""),
+                        0.0,
+                        0.0,
+                        min_lot_size=min_lot_val,
+                        op_id=op_id,
+                        source_device=device_id,
+                        expected_epoch=req_epoch,
+                    )
+                    op_row = self.conn.execute(
+                        "SELECT last_event_seq, result_json FROM sync_operations WHERE op_id = ?",
+                        (op_id,),
+                    ).fetchone()
+                    saved_r = json.loads(op_row["result_json"]) if op_row else {}
+                    results.append(
+                        {
+                            "op_id": op_id,
+                            "status": "APPLIED",
+                            "server_seq": op_row["last_event_seq"] if op_row else None,
+                            "account_version": saved_r.get("account_version"),
+                            "message": f"已加入桌面自选: {sym}",
+                        }
+                    )
+                elif op_type == "DELETE_WATCHLIST":
+                    sym = str(payload.get("symbol") or "").strip().upper()
+                    if not sym:
+                        results.append(
+                            {
+                                "op_id": op_id,
+                                "status": "INVALID_PAYLOAD",
+                                "error_code": "INVALID_PAYLOAD",
+                                "message": "自选股代码不能为空",
+                            }
+                        )
+                        continue
+                    self.delete_holding(
+                        REAL_ACCOUNT,
+                        sym,
+                        expected_account_version=base_ver,
+                        op_id=op_id,
+                        source_device=device_id,
+                        expected_epoch=req_epoch,
+                    )
+                    op_row = self.conn.execute(
+                        "SELECT last_event_seq, result_json FROM sync_operations WHERE op_id = ?",
+                        (op_id,),
+                    ).fetchone()
+                    saved_r = json.loads(op_row["result_json"]) if op_row else {}
+                    results.append(
+                        {
+                            "op_id": op_id,
+                            "status": "APPLIED",
+                            "server_seq": op_row["last_event_seq"] if op_row else None,
+                            "account_version": saved_r.get("account_version"),
+                            "message": f"已从桌面删除关注: {sym}",
+                        }
+                    )
+                elif op_type == "CORRECT_CASH":
+                    cash_raw = payload.get("cash_cny") if "cash_cny" in payload else payload.get("cash")
+                    t2_raw = payload.get("t2_pending_cash_cny") if "t2_pending_cash_cny" in payload else payload.get("t2_pending")
+                    if cash_raw is None:
+                        raise TypeError("missing cash_cny")
+                    cash_val = float(cash_raw)
+                    t2_val = float(t2_raw) if t2_raw is not None else None
+                    if not math.isfinite(cash_val) or cash_val < 0 or (t2_val is not None and (not math.isfinite(t2_val) or t2_val < 0)):
+                        results.append(
+                            {
+                                "op_id": op_id,
+                                "status": "INVALID_PAYLOAD",
+                                "error_code": "INVALID_PAYLOAD",
+                                "message": "资金金额必须为非负有限数字",
+                            }
+                        )
+                        continue
+                    self.correct_cash(
+                        REAL_ACCOUNT,
+                        cash_val,
+                        t2_pending=t2_val,
+                        expected_version=base_ver,
+                        op_id=op_id,
+                        source_device=device_id,
+                        expected_epoch=req_epoch,
+                    )
+                    op_row = self.conn.execute(
+                        "SELECT last_event_seq, result_json FROM sync_operations WHERE op_id = ?",
+                        (op_id,),
+                    ).fetchone()
+                    saved_r = json.loads(op_row["result_json"]) if op_row else {}
+                    results.append(
+                        {
+                            "op_id": op_id,
+                            "status": "APPLIED",
+                            "server_seq": op_row["last_event_seq"] if op_row else None,
+                            "account_version": saved_r.get("account_version"),
+                            "message": "桌面资金修正成功",
+                        }
+                    )
+                elif op_type == "RELEASE_T2_CASH":
+                    released = self.release_pending_t2_cash(
+                        REAL_ACCOUNT,
+                        expected_version=base_ver,
+                        op_id=op_id,
+                        source_device=device_id,
+                        expected_epoch=req_epoch,
+                    )
+                    op_row = self.conn.execute(
+                        "SELECT last_event_seq, result_json FROM sync_operations WHERE op_id = ?",
+                        (op_id,),
+                    ).fetchone()
+                    saved_r = json.loads(op_row["result_json"]) if op_row else {}
+                    results.append(
+                        {
+                            "op_id": op_id,
+                            "status": "APPLIED",
+                            "server_seq": op_row["last_event_seq"] if op_row else None,
+                            "account_version": saved_r.get("account_version"),
+                            "message": f"已释放桌面 T+2 待交收资金 ¥{released:.2f}",
+                        }
+                    )
+                else:
+                    results.append(
+                        {
+                            "op_id": op_id,
+                            "status": "INVALID_PAYLOAD",
+                            "error_code": "UNSUPPORTED_OP",
+                            "message": f"不支持的同步操作类型: {op_type}",
+                        }
+                    )
+            except TradeConflict as exc:
+                msg = str(exc)
+                err_code = "VERSION_CONFLICT" if "版本已变更" in msg else "IDEMPOTENCY_MISMATCH"
+                results.append(
+                    {
+                        "op_id": op_id,
+                        "status": "CONFLICT",
+                        "error_code": err_code,
+                        "message": msg,
+                    }
+                )
+            except ValueError as exc:
+                msg = str(exc)
+                if msg.startswith("ledger_epoch_mismatch"):
+                    raise
+                low = msg.lower()
+                if "insufficient cash" in low:
+                    err_code = "INSUFFICIENT_CASH"
+                elif "t+1" in low or "sellable" in low or "可卖" in msg:
+                    err_code = "T1_VIOLATION"
+                elif "不能删除持仓" in msg:
+                    err_code = "HOLDING_NONZERO"
+                elif "has no holding" in low or "insufficient" in low:
+                    err_code = "INSUFFICIENT_HOLDINGS"
+                elif "禁止乱序跨日补录" in msg:
+                    err_code = "BACKDATE_CONFLICT"
+                else:
+                    err_code = "INVALID_PAYLOAD"
+                status = "INVALID_PAYLOAD" if err_code == "INVALID_PAYLOAD" else "CONFLICT"
+                results.append(
+                    {
+                        "op_id": op_id,
+                        "status": status,
+                        "error_code": err_code,
+                        "message": msg,
+                    }
+                )
+            except (TypeError, KeyError, OverflowError) as exc:
+                results.append(
+                    {
+                        "op_id": op_id,
+                        "status": "INVALID_PAYLOAD",
+                        "error_code": "INVALID_PAYLOAD",
+                        "message": f"同步参数格式错误: {exc}",
+                    }
+                )
+
+        seq_row = self.conn.execute(
+            "SELECT COALESCE(MAX(seq), 0) AS latest_seq FROM sync_events WHERE ledger_epoch = ?",
+            (desktop_epoch,),
+        ).fetchone()
+        return {
+            "ok": True,
+            "server_id": server_id,
+            "ledger_epoch": desktop_epoch,
+            "latest_seq": int(seq_row["latest_seq"] if seq_row else 0),
+            "results": results,
+        }
+
+    def get_sync_handshake(self) -> Dict[str, Any]:
+        """Single consistent read-only snapshot of server identity, epoch, seqs, and versions."""
+        with self._lock, self.conn:
+            self.conn.execute("BEGIN")
+            cur = self.conn.cursor()
+            server_id, ledger_epoch = self._ensure_sync_metadata(cur)
+            seq_row = cur.execute(
+                """SELECT COALESCE(MAX(seq), 0) AS latest_seq,
+                          COALESCE(MIN(seq), 0) AS min_seq
+                   FROM sync_events WHERE ledger_epoch = ?""",
+                (ledger_epoch,),
+            ).fetchone()
+            acct_rows = cur.execute(
+                "SELECT account, COALESCE(version, 1) AS version FROM accounts"
+            ).fetchall()
+            versions = {str(r["account"]): int(r["version"]) for r in acct_rows}
+        return {
+            "protocol_version": 1,
+            "server_id": server_id,
+            "ledger_epoch": ledger_epoch,
+            "schema_version": SCHEMA_VERSION,
+            "latest_seq": int(seq_row["latest_seq"] if seq_row else 0),
+            "min_available_seq": int(seq_row["min_seq"] if seq_row else 0),
+            "account_versions": versions,
+            "server_time": _now(),
+        }
+
+    def get_sync_snapshot(self, *, account: str = REAL_ACCOUNT, trades_limit: int = 200) -> Dict[str, Any]:
+        """Read complete authoritative account baseline inside one SQLite read transaction (no writes)."""
+        _validate_account(account)
+        with self._lock, self.conn:
+            self.conn.execute("BEGIN")
+            cur = self.conn.cursor()
+            server_id, ledger_epoch = self._ensure_sync_metadata(cur)
+            seq_row = cur.execute(
+                "SELECT COALESCE(MAX(seq), 0) AS latest_seq FROM sync_events WHERE ledger_epoch = ?",
+                (ledger_epoch,),
+            ).fetchone()
+            snapshot_seq = int(seq_row["latest_seq"] if seq_row else 0)
+            acct_row = cur.execute(
+                "SELECT * FROM accounts WHERE account = ?",
+                (account,),
+            ).fetchone()
+            acct_dict = dict(acct_row) if acct_row else {}
+            pending_rows = cur.execute(
+                """SELECT * FROM cash_settlements
+                   WHERE account = ? AND status = 'pending'
+                   ORDER BY settle_date ASC, id ASC""",
+                (account,),
+            ).fetchall()
+            pending_list = [dict(r) for r in pending_rows]
+            pending_total = round(sum(float(r.get("amount_cny") or 0.0) for r in pending_list), 4)
+            holdings_rows = cur.execute(
+                "SELECT * FROM holdings WHERE account = ? ORDER BY symbol ASC",
+                (account,),
+            ).fetchall()
+            deleted_rows = cur.execute(
+                "SELECT symbol, deleted_at FROM deleted_holdings WHERE account = ? ORDER BY symbol ASC",
+                (account,),
+            ).fetchall()
+            trades_rows = cur.execute(
+                """SELECT * FROM trades WHERE account = ?
+                   ORDER BY id DESC LIMIT ?""",
+                (account, max(1, int(trades_limit))),
+            ).fetchall()
+        trades_list = []
+        for r in reversed(trades_rows):
+            d = dict(r)
+            if d.get("server_trade_id") is None:
+                d["server_trade_id"] = int(d["id"])
+            trades_list.append(d)
+        return {
+            "protocol_version": 1,
+            "server_id": server_id,
+            "ledger_epoch": ledger_epoch,
+            "snapshot_seq": snapshot_seq,
+            "account": account,
+            "account_version": int(acct_dict.get("version") or 1),
+            "cash_cny": round(float(acct_dict.get("cash_cny") or 0.0), 4),
+            "t2_pending_cash_cny": pending_total,
+            "initial_equity_cny": round(float(acct_dict.get("initial_equity_cny") or 0.0), 4),
+            "updated_at": acct_dict.get("updated_at") or _now(),
+            "holdings": [dict(r) for r in holdings_rows],
+            "deleted_holdings": [dict(r) for r in deleted_rows],
+            "cash_settlements": pending_list,
+            "trades": trades_list,
+        }
+
+    def get_sync_events(
+        self,
+        *,
+        since_seq: int = 0,
+        limit: int = 500,
+        expected_epoch: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Read incremental sync events strictly after since_seq in a single transaction."""
+        with self._lock, self.conn:
+            self.conn.execute("BEGIN")
+            cur = self.conn.cursor()
+            server_id, ledger_epoch = self._ensure_sync_metadata(cur)
+            if expected_epoch and expected_epoch != ledger_epoch:
+                raise ValueError(f"ledger_epoch_mismatch:{ledger_epoch}")
+            bounds = cur.execute(
+                """SELECT COALESCE(MIN(seq), 0) AS min_seq,
+                          COALESCE(MAX(seq), 0) AS max_seq
+                   FROM sync_events WHERE ledger_epoch = ?""",
+                (ledger_epoch,),
+            ).fetchone()
+            min_seq = int(bounds["min_seq"] if bounds else 0)
+            high_watermark = int(bounds["max_seq"] if bounds else 0)
+            if since_seq > 0 and min_seq > 0 and since_seq < min_seq - 1:
+                raise ValueError("cursor_expired")
+            fetch_limit = max(1, min(1000, int(limit)))
+            rows = cur.execute(
+                """SELECT * FROM sync_events
+                   WHERE ledger_epoch = ? AND seq > ?
+                   ORDER BY seq ASC LIMIT ?""",
+                (ledger_epoch, int(since_seq), fetch_limit + 1),
+            ).fetchall()
+        has_more = len(rows) > fetch_limit
+        sliced = rows[:fetch_limit]
+        events = []
+        for r in sliced:
+            item = dict(r)
+            try:
+                item["payload"] = json.loads(item.pop("payload_json") or "{}")
+            except Exception:
+                item["payload"] = {}
+                item.pop("payload_json", None)
+            events.append(item)
+        next_seq = int(events[-1]["seq"]) if events else int(since_seq)
+        return {
+            "server_id": server_id,
+            "ledger_epoch": ledger_epoch,
+            "from_seq": int(since_seq),
+            "next_seq": next_seq,
+            "high_watermark": high_watermark,
+            "has_more": has_more,
+            "events": events,
+        }
 
 
 def _validate_account(account: str) -> None:

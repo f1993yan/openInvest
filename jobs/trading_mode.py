@@ -31,6 +31,8 @@ _ALIASES = {
 
 
 def normalize_trading_mode(value: Any) -> str:
+    if isinstance(value, dict):
+        value = value.get("mode") or value.get("value") or value.get("label") or ""
     text = str(value or "").strip()
     if not text:
         return DEFAULT_TRADING_MODE
