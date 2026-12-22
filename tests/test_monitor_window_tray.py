@@ -109,3 +109,94 @@ def test_tray_quit_command_uses_normal_shutdown_path():
     MonitorWindow._poll_tray_commands(win)
     win._on_close.assert_called_once_with()
     win.root.after.assert_not_called()
+
+
+def test_tray_controller_dynamic_devices_menu_and_revoke(tmp_path, monkeypatch):
+    _write_launcher(tmp_path, "xxxhdpi")
+    commands = []
+    devices = [
+        {"device_id": "dev_active_rw", "device_name": "TestPhone-RW", "role": "mobile_sync", "status": "active"},
+        {"device_id": "dev_active_ro", "device_name": "TestPhone-RO", "role": "mobile_readonly", "status": "active"},
+        {"device_id": "dev_revoked", "device_name": "OldPhone", "role": "mobile_sync", "status": "revoked"},
+    ]
+
+    class FakeMenuItem:
+        def __init__(self, label, action, default=False, enabled=True):
+            self.label = label
+            self.action = action
+            self.default = default
+            self.enabled = enabled
+
+    class FakeMenu:
+        SEPARATOR = object()
+
+        def __init__(self, *items):
+            self.items = items
+
+    class FakeIcon:
+        def __init__(self, name, image, title, menu):
+            self.name = name
+            self.image = image
+            self.title = title
+            self.menu = menu
+            self.updated = False
+
+        def run_detached(self):
+            return None
+
+        def update_menu(self):
+            self.updated = True
+
+        def stop(self):
+            return None
+
+    fake_pystray = types.SimpleNamespace(Menu=FakeMenu, MenuItem=FakeMenuItem, Icon=FakeIcon)
+    monkeypatch.setitem(sys.modules, "pystray", fake_pystray)
+
+    controller = TrayController(tmp_path, commands.append, devices_provider=lambda: devices)
+    assert controller.start() is True
+    assert controller.icon.title == "OpenInvest 标的监控 (已配对 2 台手机)"
+
+    factory = controller.icon.menu.items[0]
+    built = factory()
+    labels = [getattr(i, "label", "<SEP>") for i in built]
+    assert "📱 TestPhone-RW [双向]" in labels
+    assert "📱 TestPhone-RO [只读]" in labels
+    assert not any("OldPhone" in lbl for lbl in labels)
+
+    # Trigger one-click revoke and role toggle on active RW device submenu
+    rw_item = next(i for i in built if getattr(i, "label", "") == "📱 TestPhone-RW [双向]")
+    rw_item.action.items[0].action()
+    rw_item.action.items[1].action()
+    assert commands == ["revoke_device:dev_active_rw", "toggle_device_role:dev_active_rw:mobile_readonly"]
+
+    # Empty state shows disabled placeholder
+    devices.clear()
+    controller.update_menu()
+    assert controller.icon.updated is True
+    assert controller.icon.title == "OpenInvest 标的监控 (未配对手机)"
+    empty_built = factory()
+    placeholder = next(i for i in empty_built if getattr(i, "label", "") == "已配对手机：无")
+    assert placeholder.enabled is False
+
+
+def test_tray_revoke_and_open_pair_commands(monkeypatch):
+    import scripts.monitor_desktop_window as mdw
+
+    revoked_ids = []
+    monkeypatch.setattr(mdw, "revoke_desktop_device", lambda dev_id: (revoked_ids.append(dev_id) or True))
+
+    win = MagicMock()
+    win.closing = False
+    win.demo = False
+    win.tray_commands = queue.Queue()
+    win.tray_commands.put("open_sync_pair")
+    win.tray_commands.put("revoke_device:dev_test_1")
+
+    MonitorWindow._poll_tray_commands(win)
+
+    win._show_from_tray.assert_called_once_with()
+    win._open_sync_pair_dialog.assert_called_once_with()
+    assert revoked_ids == ["dev_test_1"]
+    win._refresh_sync_dialog_devices.assert_called_once_with()
+    win.tray_controller.update_menu.assert_called_once_with()

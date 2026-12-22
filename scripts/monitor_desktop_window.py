@@ -37,11 +37,17 @@ from scripts.monitor_window_widgets import *
 from scripts.monitor_window_analysis import MonitorAnalysisMixin
 from scripts.monitor_window_news import MonitorNewsMixin
 from scripts.monitor_window_selection import MonitorSelectionMixin
+from scripts.monitor_window_sync import (
+    MonitorSyncMixin,
+    list_desktop_devices,
+    revoke_desktop_device,
+    update_desktop_device_role,
+)
 from scripts.monitor_window_trade import MonitorTradeMixin
 from scripts.monitor_window_tray import TrayController
 
 
-class MonitorWindow(MonitorNewsMixin, MonitorSelectionMixin, MonitorTradeMixin, MonitorAnalysisMixin):
+class MonitorWindow(MonitorNewsMixin, MonitorSelectionMixin, MonitorTradeMixin, MonitorAnalysisMixin, MonitorSyncMixin):
     def __init__(
         self,
         snapshot_path: Path,
@@ -106,6 +112,8 @@ class MonitorWindow(MonitorNewsMixin, MonitorSelectionMixin, MonitorTradeMixin, 
         self.trading_mode_switch: Optional[ModeSlider] = None
         self.action_email_enabled = True
         self.action_email_btn: Optional[tk.Label] = None
+        self.sync_pair_btn: Optional[tk.Label] = None
+        self.sync_dialog: Optional[tk.Toplevel] = None
         self.card_widgets: Dict[str, tk.Frame] = {}
         self.dialogs: Dict[str, tk.Toplevel] = {}
         self.analysis_queue: queue.Queue[tuple[str, str, Optional[Dict[str, Any]]]] = queue.Queue()
@@ -214,10 +222,21 @@ class MonitorWindow(MonitorNewsMixin, MonitorSelectionMixin, MonitorTradeMixin, 
             cursor="hand2",
         )
         self.action_email_btn.pack(side=tk.RIGHT, fill=tk.Y, padx=(0, 2), pady=5)
+        self.sync_pair_btn = tk.Label(
+            titlebar,
+            text="配对",
+            bg="#eef6ff",
+            fg=BLUE,
+            font=("Microsoft YaHei UI", 8, "bold"),
+            padx=8,
+            cursor="hand2",
+        )
+        self.sync_pair_btn.pack(side=tk.RIGHT, fill=tk.Y, padx=(0, 2), pady=5)
         close_btn.bind("<Button-1>", lambda _event: self._hide_to_tray())
         min_btn.bind("<Button-1>", lambda _event: self._minimize())
         self.pin_btn.bind("<Button-1>", lambda _event: self._toggle_pin())
         self.action_email_btn.bind("<Button-1>", lambda _event: self._toggle_action_email_enabled())
+        self.sync_pair_btn.bind("<Button-1>", lambda _event: self._open_sync_pair_dialog())
         close_btn.bind("<Enter>", lambda _event: close_btn.configure(bg="#e5484d", fg="#ffffff"))
         close_btn.bind("<Leave>", lambda _event: close_btn.configure(bg=PANEL_BG, fg=MUTED))
         min_btn.bind("<Enter>", lambda _event: min_btn.configure(bg="#eef2f7", fg=TEXT))
@@ -226,6 +245,8 @@ class MonitorWindow(MonitorNewsMixin, MonitorSelectionMixin, MonitorTradeMixin, 
         self.pin_btn.bind("<Leave>", lambda _event: self.pin_btn.configure(bg=PANEL_BG))
         self.action_email_btn.bind("<Enter>", lambda _event: self._render_action_email_button(self.action_email_enabled, hover=True))
         self.action_email_btn.bind("<Leave>", lambda _event: self._render_action_email_button(self.action_email_enabled))
+        self.sync_pair_btn.bind("<Enter>", lambda _event: self.sync_pair_btn.configure(bg="#dcebff"))
+        self.sync_pair_btn.bind("<Leave>", lambda _event: self.sync_pair_btn.configure(bg="#eef6ff"))
         for widget in (titlebar, brand, title_hint):
             widget.bind("<ButtonPress-1>", self._start_drag)
             widget.bind("<B1-Motion>", self._drag_window)
@@ -425,6 +446,33 @@ class MonitorWindow(MonitorNewsMixin, MonitorSelectionMixin, MonitorTradeMixin, 
                 break
             if command == "show":
                 self._show_from_tray()
+            elif command == "open_sync_pair":
+                self._show_from_tray()
+                self._open_sync_pair_dialog()
+            elif command.startswith("revoke_device:"):
+                dev_id = command.split(":", 1)[1].strip()
+                if dev_id and not self.demo:
+                    try:
+                        ok = revoke_desktop_device(dev_id)
+                        self.status_text.set(f"已吊销设备 {dev_id}" if ok else f"未找到设备 {dev_id}")
+                    except Exception as exc:
+                        self.status_text.set(f"吊销失败: {exc}")
+                    self._refresh_sync_dialog_devices()
+                    if self.tray_controller is not None:
+                        self.tray_controller.update_menu()
+            elif command.startswith("toggle_device_role:"):
+                parts = command.split(":", 2)
+                if len(parts) == 3 and not self.demo:
+                    dev_id, new_role = parts[1].strip(), parts[2].strip()
+                    try:
+                        ok = update_desktop_device_role(dev_id, new_role)
+                        if ok:
+                            self.status_text.set(f"已更新设备 {dev_id} 权限为 {new_role}")
+                    except Exception as exc:
+                        self.status_text.set(f"更新设备权限失败: {exc}")
+                    self._refresh_sync_dialog_devices()
+                    if self.tray_controller is not None:
+                        self.tray_controller.update_menu()
             elif command == "quit":
                 self._on_close()
                 return
@@ -451,7 +499,11 @@ class MonitorWindow(MonitorNewsMixin, MonitorSelectionMixin, MonitorTradeMixin, 
             pass
 
     def _setup_tray_icon(self) -> None:
-        self.tray_controller = TrayController(ROOT, self.tray_commands.put)
+        self.tray_controller = TrayController(
+            ROOT,
+            self.tray_commands.put,
+            devices_provider=None if self.demo else list_desktop_devices,
+        )
         if not self.tray_controller.start():
             self.tray_controller = None
 
