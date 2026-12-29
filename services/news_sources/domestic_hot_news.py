@@ -9,6 +9,8 @@ from __future__ import annotations
 import logging
 import os
 import re
+import threading
+import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Dict, Iterable, List, Optional, Sequence
@@ -20,6 +22,22 @@ from services.news_sources import RawNewsItem
 log = logging.getLogger(__name__)
 
 _UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+_AKSHARE_LEADERS_LOCK = threading.Lock()
+_AKSHARE_LEADERS_CACHE: Dict[tuple[str, int], tuple[float, List[Dict[str, Any]]]] = {}
+_AKSHARE_LEADERS_CACHE_TTL_SEC = 600.0
+_AKSHARE_CONCEPT_FAILS = 0
+_AKSHARE_CONCEPT_OPEN_UNTIL = 0.0
+_AKSHARE_CONCEPT_FAIL_THRESHOLD = 2
+_AKSHARE_CONCEPT_COOLDOWN_SEC = 300.0
+
+
+def _reset_akshare_leaders_state() -> None:
+    """Reset in-process akshare concept cache and circuit breaker state (for tests)."""
+    global _AKSHARE_CONCEPT_FAILS, _AKSHARE_CONCEPT_OPEN_UNTIL
+    with _AKSHARE_LEADERS_LOCK:
+        _AKSHARE_LEADERS_CACHE.clear()
+        _AKSHARE_CONCEPT_FAILS = 0
+        _AKSHARE_CONCEPT_OPEN_UNTIL = 0.0
 
 
 @dataclass(frozen=True)
@@ -276,7 +294,14 @@ def fetch_baidu_hot_news(*, max_items: int = 20) -> List[RawNewsItem]:
 def enrich_news_items(items: Iterable[RawNewsItem], *, max_leaders: int = 3) -> List[RawNewsItem]:
     """Attach sector and leader metadata to news items in-place-compatible form."""
     out: List[RawNewsItem] = []
+    needs_risk_enrichment = False
     for item in items:
+        meta_existing = item.raw_meta or {}
+        if "risk_impacts" not in meta_existing:
+            needs_risk_enrichment = True
+        if meta_existing.get("sectors"):
+            out.append(item)
+            continue
         text = f"{item.title}\n{item.snippet}\n{item.text}"
         sectors = infer_sectors(text)
         if not sectors:
@@ -293,7 +318,7 @@ def enrich_news_items(items: Iterable[RawNewsItem], *, max_leaders: int = 3) -> 
                     "concept_names": list(sector.concept_names),
                 }
             )
-        meta = dict(item.raw_meta or {})
+        meta = dict(meta_existing)
         meta["sectors"] = sector_payload
         out.append(
             RawNewsItem(
@@ -307,6 +332,8 @@ def enrich_news_items(items: Iterable[RawNewsItem], *, max_leaders: int = 3) -> 
                 raw_meta=meta,
             )
         )
+    if not needs_risk_enrichment:
+        return out
     try:
         from services.news_sources.news_risk_model import enrich_risk_impacts
         return enrich_risk_impacts(out)
@@ -472,19 +499,31 @@ def _iter_card_entries(cards: Iterable[Dict[str, Any]]) -> Iterable[Dict[str, An
 
 
 def _find_akshare_leaders(theme: SectorTheme, *, max_leaders: int) -> List[Dict[str, Any]]:
+    global _AKSHARE_CONCEPT_FAILS, _AKSHARE_CONCEPT_OPEN_UNTIL
+    cache_key = (theme.name, max_leaders)
+    now = time.monotonic()
+    with _AKSHARE_LEADERS_LOCK:
+        if now < _AKSHARE_CONCEPT_OPEN_UNTIL:
+            return []
+        cached = _AKSHARE_LEADERS_CACHE.get(cache_key)
+        if cached is not None and cached[0] > now:
+            return [dict(row) for row in cached[1]]
+
     try:
         import akshare as ak  # type: ignore
     except Exception:
         return []
 
+    saw_error = False
     for concept in theme.concept_names:
         try:
             df = ak.stock_board_concept_cons_em(symbol=concept)
         except Exception:
+            saw_error = True
             continue
         rows = _rank_stock_rows(df, max_leaders=max_leaders)
         if rows:
-            return [
+            leaders = [
                 {
                     "symbol": row["symbol"],
                     "name": row["name"],
@@ -495,6 +534,29 @@ def _find_akshare_leaders(theme: SectorTheme, *, max_leaders: int) -> List[Dict[
                 }
                 for row in rows
             ]
+            with _AKSHARE_LEADERS_LOCK:
+                _AKSHARE_CONCEPT_FAILS = 0
+                _AKSHARE_LEADERS_CACHE[cache_key] = (
+                    time.monotonic() + _AKSHARE_LEADERS_CACHE_TTL_SEC,
+                    [dict(row) for row in leaders],
+                )
+            return leaders
+
+    with _AKSHARE_LEADERS_LOCK:
+        if saw_error:
+            _AKSHARE_CONCEPT_FAILS += 1
+            if _AKSHARE_CONCEPT_FAILS >= _AKSHARE_CONCEPT_FAIL_THRESHOLD:
+                _AKSHARE_CONCEPT_OPEN_UNTIL = time.monotonic() + _AKSHARE_CONCEPT_COOLDOWN_SEC
+                log.warning(
+                    "akshare concept leaders 连续失败 %d 次，熔断 %.0fs 并回退静态龙头映射",
+                    _AKSHARE_CONCEPT_FAILS,
+                    _AKSHARE_CONCEPT_COOLDOWN_SEC,
+                )
+        else:
+            _AKSHARE_LEADERS_CACHE[cache_key] = (
+                time.monotonic() + _AKSHARE_LEADERS_CACHE_TTL_SEC,
+                [],
+            )
     return []
 
 

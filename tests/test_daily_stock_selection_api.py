@@ -153,3 +153,141 @@ def test_scheduled_daily_stock_selection_runs_on_trading_day(monkeypatch):
     assert result["status"] == "ok"
     assert result["stocks"] == 1
     assert result["latest_path"] == "latest"
+
+
+def test_fetch_sector_flow_browser_populates_leaders(monkeypatch):
+    from utils import browser_scraper
+
+    class _Resp:
+        def __init__(self, payload):
+            self._payload = payload
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return self._payload
+
+    def _fake_get(url, params=None, headers=None, timeout=None):
+        code = (params or {}).get("code")
+        if code == "m:90+s:4":
+            return _Resp(
+                {
+                    "data": {
+                        "diff": [
+                            {"f12": "BK0448", "f14": "通信设备", "f3": 2.1, "f62": 2120918016},
+                            {"f12": "BK1033", "f14": "电池", "f3": 1.3, "f62": 1494075488},
+                        ]
+                    }
+                }
+            )
+        if code == "b:BK0448":
+            return _Resp(
+                {
+                    "data": {
+                        "diff": [
+                            {"f12": "600105", "f14": "永鼎股份", "f62": 767333764},
+                            {"f12": "00700", "f14": "腾讯控股", "f62": 1000},
+                            {"f12": "300308", "f14": "中际旭创", "f3": 3.5, "f62": 567097584},
+                        ]
+                    }
+                }
+            )
+        if code == "b:BK1033":
+            raise RuntimeError("transient timeout")
+        raise AssertionError(f"unexpected code: {code}")
+
+    monkeypatch.setattr("requests.get", _fake_get)
+
+    rows = browser_scraper.fetch_sector_flow_browser(max_sectors=2, max_leaders=5)
+
+    assert len(rows) == 2
+    assert rows[0]["rank"] == 1
+    assert rows[0]["sector"] == "通信设备"
+    assert rows[0]["fund_flow_source"] == "eastmoney_api"
+    assert [l["symbol"] for l in rows[0]["leaders"]] == ["600105", "300308"]
+    assert rows[0]["leaders"][0]["reason"] == "通信设备板块内资金流排名第 1"
+    assert rows[0]["leaders"][1]["change_pct"] == 3.5
+    assert rows[1]["rank"] == 2
+    assert rows[1]["leaders"] == []
+
+
+def test_fetch_northbound_stocks_browser_uses_top10deal(monkeypatch):
+    from utils import browser_scraper
+
+    captured = {}
+
+    class _Resp:
+        def json(self):
+            return {
+                "success": True,
+                "result": {
+                    "data": [
+                        {
+                            "TRADE_DATE": "2026-12-25 00:00:00",
+                            "SECURITY_CODE": "601318",
+                            "SECURITY_NAME": "中国平安",
+                            "MUTUAL_TYPE": "001",
+                            "NET_BUY_AMT": None,
+                            "DEAL_AMT": 9999999999,
+                            "CHANGE_RATE": 0.5,
+                            "RANK": 1,
+                        },
+                        {
+                            "TRADE_DATE": "2026-12-28 00:00:00",
+                            "SECURITY_CODE": "600519",
+                            "SECURITY_NAME": "贵州茅台",
+                            "MUTUAL_TYPE": "001",
+                            "NET_BUY_AMT": None,
+                            "DEAL_AMT": 1003803243,
+                            "CHANGE_RATE": -0.23,
+                            "RANK": 1,
+                        },
+                        {
+                            "TRADE_DATE": "2026-12-28 00:00:00",
+                            "SECURITY_CODE": "300750",
+                            "SECURITY_NAME": "宁德时代",
+                            "MUTUAL_TYPE": "003",
+                            "NET_BUY_AMT": None,
+                            "DEAL_AMT": 1951833192,
+                            "CHANGE_RATE": 1.2,
+                            "RANK": 1,
+                        },
+                        {
+                            "TRADE_DATE": "2026-12-28 00:00:00",
+                            "SECURITY_CODE": "300750",
+                            "SECURITY_NAME": "宁德时代",
+                            "MUTUAL_TYPE": "003",
+                            "NET_BUY_AMT": None,
+                            "DEAL_AMT": 100000000,
+                            "CHANGE_RATE": 1.2,
+                            "RANK": 2,
+                        },
+                        {
+                            "TRADE_DATE": "2026-12-28 00:00:00",
+                            "SECURITY_CODE": "00700",
+                            "SECURITY_NAME": "腾讯控股",
+                            "MUTUAL_TYPE": "001",
+                            "NET_BUY_AMT": None,
+                            "DEAL_AMT": 5000000000,
+                            "CHANGE_RATE": 2.0,
+                            "RANK": 3,
+                        },
+                    ]
+                },
+            }
+
+    def _fake_get(url, params=None, headers=None, timeout=None):
+        captured["params"] = params
+        return _Resp()
+
+    monkeypatch.setattr("requests.get", _fake_get)
+
+    rows = browser_scraper.fetch_northbound_stocks_browser(max_stocks=10)
+
+    assert captured["params"]["reportName"] == "RPT_MUTUAL_TOP10DEAL"
+    assert [r["symbol"] for r in rows] == ["300750", "600519"]
+    assert rows[0]["source"] == "eastmoney_top10deal"
+    assert rows[0]["deal_amt_cny"] == 1951833192.0
+    assert "深股通十大成交活跃股" in rows[0]["reason"]
+    assert "沪股通十大成交活跃股" in rows[1]["reason"]

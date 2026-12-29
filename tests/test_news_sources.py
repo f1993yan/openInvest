@@ -386,3 +386,77 @@ def test_rss_feed_parses_minimal_feed():
     assert out[0].title == "<b>A</b>"  # title 不剥 HTML（让 LLM 看到原貌）
     assert "<p>" not in out[0].snippet   # snippet 剥了
     assert out[0].published_at and out[0].published_at.startswith("2026-05-13")
+
+
+def test_find_sector_leaders_caches_akshare_results(monkeypatch):
+    import pandas as pd
+    from services.news_sources import domestic_hot_news as mod
+
+    mod._reset_akshare_leaders_state()
+    monkeypatch.setenv("INVEST_NEWS_AKSHARE_LEADERS", "1")
+    calls = []
+
+    class _Ak:
+        @staticmethod
+        def stock_board_concept_cons_em(symbol):
+            calls.append(symbol)
+            return pd.DataFrame(
+                [
+                    {"代码": "601138", "名称": "工业富联", "涨跌幅": 3.2, "成交额": 5_000_000_000, "总市值": 400_000_000_000},
+                ]
+            )
+
+    monkeypatch.setitem(sys.modules, "akshare", _Ak)
+    theme = mod.SECTOR_THEMES[0]
+    first = mod.find_sector_leaders(theme, max_leaders=3)
+    second = mod.find_sector_leaders(theme, max_leaders=3)
+
+    assert len(calls) == 1
+    assert first == second
+    assert any(row["symbol"] == "601138" for row in first)
+    mod._reset_akshare_leaders_state()
+
+
+def test_find_sector_leaders_opens_circuit_breaker_after_repeated_failures(monkeypatch):
+    from services.news_sources import domestic_hot_news as mod
+
+    mod._reset_akshare_leaders_state()
+    monkeypatch.setenv("INVEST_NEWS_AKSHARE_LEADERS", "1")
+    calls = []
+
+    class _Ak:
+        @staticmethod
+        def stock_board_concept_cons_em(symbol):
+            calls.append(symbol)
+            raise RuntimeError("502 Bad Gateway")
+
+    monkeypatch.setitem(sys.modules, "akshare", _Ak)
+    t1, t2, t3 = mod.SECTOR_THEMES[0], mod.SECTOR_THEMES[1], mod.SECTOR_THEMES[2]
+    res1 = mod.find_sector_leaders(t1, max_leaders=3)
+    res2 = mod.find_sector_leaders(t2, max_leaders=3)
+    calls_after_two = len(calls)
+    res3 = mod.find_sector_leaders(t3, max_leaders=3)
+
+    assert calls_after_two == len(t1.concept_names) + len(t2.concept_names)
+    assert len(calls) == calls_after_two
+    assert all(row.get("source") == "fallback_theme_map" for row in res1)
+    assert all(row.get("source") == "fallback_theme_map" for row in res2)
+    assert all(row.get("source") == "fallback_theme_map" for row in res3)
+    mod._reset_akshare_leaders_state()
+
+
+def test_enrich_news_items_skips_items_already_enriched(monkeypatch):
+    from services.news_sources import domestic_hot_news as mod
+
+    called = []
+    monkeypatch.setattr(mod, "find_sector_leaders", lambda *a, **kw: called.append(a) or [])
+    existing = RawNewsItem(
+        src_name="stub",
+        title="AI算力服务器大涨",
+        url="https://n.example/already",
+        snippet="光模块",
+        raw_meta={"sectors": [{"sector": "AI算力", "leaders": [{"symbol": "601138", "name": "工业富联"}]}], "risk_impacts": []},
+    )
+    out = mod.enrich_news_items([existing])
+    assert out[0] is existing
+    assert called == []

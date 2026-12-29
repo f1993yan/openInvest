@@ -325,3 +325,71 @@ def test_daily_selection_does_not_fallback_when_behavioral_factor_is_unavailable
 
     assert result.stocks == []
     assert result.news_impact_summary["factor_unavailable_filtered"] == 1
+
+
+def _long_history(seed: int, drift: float, start_price: float, *, periods: int = 360) -> pd.DataFrame:
+    import numpy as np
+
+    rng = np.random.default_rng(seed)
+    returns = drift + rng.normal(0.0, 0.008, periods)
+    close = start_price * np.cumprod(1.0 + returns)
+    open_p = close * 0.995
+    high = close * 1.01
+    low = close * 0.99
+    volume = 1_000_000 * (1.0 + rng.normal(0.0, 0.05, periods))
+    return pd.DataFrame(
+        {"Open": open_p, "High": high, "Low": low, "Close": close, "Volume": volume},
+        index=pd.bdate_range("2025-06-02", periods=periods),
+    )
+
+
+def test_daily_selection_ranks_behavioral_top_k_within_affordable_universe():
+    # 4 high-priced stocks (>50 CNY/share, >5000 CNY/lot) with stronger drift than affordable stocks.
+    histories = {
+        "600001": _long_history(1, 0.0040, 120.0),
+        "600002": _long_history(2, 0.0038, 110.0),
+        "600003": _long_history(3, 0.0036, 100.0),
+        "600004": _long_history(4, 0.0034, 90.0),
+        # 2 affordable stocks (<=50 CNY/share) that still meet positive ret60 & above EMA100.
+        "000001": _long_history(5, 0.0018, 12.0),
+        "000002": _long_history(6, 0.0015, 10.0),
+    }
+    leaders = [{"symbol": sym, "name": sym} for sym in histories]
+    result = build_daily_selection(
+        [],
+        histories,
+        available_cash_cny=5000.0,
+        sector_fund_flows=[{"sector": "科技", "leaders": leaders}],
+        max_stocks=10,
+    )
+
+    selected_symbols = {row.symbol for row in result.stocks}
+    assert selected_symbols
+    assert selected_symbols.issubset({"000001", "000002"})
+    assert result.news_impact_summary["affordability_filtered"] == 4
+    assert result.news_impact_summary["factor_not_selected_filtered"] == 0
+
+
+def test_daily_selection_stays_empty_when_no_affordable_stock_is_eligible():
+    histories = {
+        "600001": _long_history(1, 0.0040, 120.0),
+        "600002": _long_history(2, 0.0038, 110.0),
+        "600003": _long_history(3, 0.0036, 100.0),
+        "600004": _long_history(4, 0.0034, 90.0),
+        # Affordable but steadily falling -> fails behavioral eligibility gate.
+        "000003": _long_history(7, -0.0030, 15.0),
+    }
+    leaders = [{"symbol": sym, "name": sym} for sym in histories]
+    result = build_daily_selection(
+        [],
+        histories,
+        available_cash_cny=5000.0,
+        sector_fund_flows=[{"sector": "科技", "leaders": leaders}],
+        max_stocks=10,
+    )
+
+    assert result.stocks == []
+    assert result.reference_pool == []
+    assert result.action_pool == []
+    assert result.news_impact_summary["affordability_filtered"] == 4
+    assert result.news_impact_summary["factor_not_selected_filtered"] == 1

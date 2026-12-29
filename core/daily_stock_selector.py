@@ -202,10 +202,6 @@ def build_daily_selection(
     sector_heat = {row.sector: row.heat_score for row in sector_rows}
     flow_by_sector = {row["sector"]: row for row in flow_rows}
     flow_by_symbol: Dict[str, Dict[str, Any]] = {}
-    behavioral_assessments = assess_behavioral_universe(
-        history_by_symbol,
-        as_of=trade_date,
-    )
     for flow in flow_rows:
         for leader in flow.get("leaders") or []:
             symbol = str(leader.get("symbol") or "").strip()
@@ -262,15 +258,39 @@ def build_daily_selection(
 
     stocks: List[StockSelection] = []
     _tapes: Dict[str, Any] = {}
-    affordability_filtered = 0
-    factor_unavailable_filtered = 0
-    factor_not_selected_filtered = 0
+    _affordabilities: Dict[str, Affordability] = {}
     for symbol, bucket in stock_buckets.items():
         tape = analyze_daily_tape(history_by_symbol.get(symbol), trade_date=trade_date)
         if tape is None:
             continue
         _tapes[symbol] = tape
-        affordability = build_affordability(tape.close, available_cash_cny=available_cash_cny, lot_size=lot_size)
+        _affordabilities[symbol] = build_affordability(
+            tape.close,
+            available_cash_cny=available_cash_cny,
+            lot_size=lot_size,
+        )
+
+    selectable_symbols: Optional[set[str]] = None
+    if available_cash_cny is not None:
+        selectable_symbols = {
+            symbol
+            for symbol, affordability in _affordabilities.items()
+            if affordability.affordable is not False
+        }
+    behavioral_assessments = assess_behavioral_universe(
+        history_by_symbol,
+        as_of=trade_date,
+        selectable_symbols=selectable_symbols,
+    )
+
+    affordability_filtered = 0
+    factor_unavailable_filtered = 0
+    factor_not_selected_filtered = 0
+    for symbol, bucket in stock_buckets.items():
+        tape = _tapes.get(symbol)
+        if tape is None:
+            continue
+        affordability = _affordabilities[symbol]
         if affordability.affordable is False:
             affordability_filtered += 1
             continue

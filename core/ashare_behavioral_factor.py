@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import asdict, dataclass, field
-from typing import Any, Dict, Mapping, Optional, Sequence
+from typing import Any, Collection, Dict, Mapping, Optional, Sequence
 
 import pandas as pd
 
@@ -436,6 +436,7 @@ def assess_e30_universe(
     top_k: int = ENTRY_COUNT,
     gross_exposure: float = 0.95,
     max_weight: float = 0.35,
+    selectable_symbols: Optional[Collection[str]] = None,
 ) -> Dict[str, AShareBehavioralAssessment]:
     """Route B causal E30 factor: 50% P + 50% LOO 126d R, EMA30 smoothed, strict Top-4."""
     point_in_time_histories = {
@@ -480,7 +481,13 @@ def assess_e30_universe(
         valid_latest.index.tolist(),
         key=lambda s: (-float(valid_latest[s]), s),
     )
-    selected = ranked_syms[: max(1, int(top_k))]
+    allowed = (
+        {str(s).strip().upper() for s in selectable_symbols}
+        if selectable_symbols is not None
+        else None
+    )
+    ranked_pool = ranked_syms if allowed is None else [s for s in ranked_syms if s in allowed]
+    selected = ranked_pool[: max(1, int(top_k))]
 
     latest_features = pd.DataFrame(
         {
@@ -510,7 +517,11 @@ def assess_e30_universe(
         reason = (
             "top4_e30_residual_momentum"
             if is_selected
-            else "eligibility_gate_failed" if not elig else "outside_top4_cross_section"
+            else "outside_selectable_universe"
+            if (allowed is not None and symbol not in allowed)
+            else "eligibility_gate_failed"
+            if not elig
+            else "outside_top4_cross_section"
         )
         assessments[symbol] = AShareBehavioralAssessment(
             symbol=symbol,
@@ -543,6 +554,7 @@ def assess_behavioral_universe(
     gross_exposure: float = 0.95,
     max_weight: float = 0.35,
     model_key: str = LEGACY_MODEL_KEY,
+    selectable_symbols: Optional[Collection[str]] = None,
 ) -> Dict[str, AShareBehavioralAssessment]:
     if model_key == E30_MODEL_KEY:
         return assess_e30_universe(
@@ -551,6 +563,7 @@ def assess_behavioral_universe(
             top_k=top_k,
             gross_exposure=gross_exposure,
             max_weight=max_weight,
+            selectable_symbols=selectable_symbols,
         )
     point_in_time_histories = {
         str(symbol).strip().upper(): _normalize_history(frame, as_of)
@@ -561,7 +574,13 @@ def assess_behavioral_universe(
     if features.empty:
         return {symbol: AShareBehavioralAssessment(symbol=symbol) for symbol in all_symbols}
     ranked = features["behavioral_score"].dropna().sort_values(ascending=False)
-    selected = list(ranked.head(max(1, int(top_k))).index)
+    allowed = (
+        {str(s).strip().upper() for s in selectable_symbols}
+        if selectable_symbols is not None
+        else None
+    )
+    ranked_pool = ranked if allowed is None else ranked[ranked.index.isin(allowed)]
+    selected = list(ranked_pool.head(max(1, int(top_k))).index)
     weights = _inverse_volatility_weights(selected, features, gross_exposure=gross_exposure, max_weight=max_weight)
     samples = _calibration_samples(point_in_time_histories)
     trailing_performance = _trailing_factor_performance(
@@ -583,6 +602,7 @@ def assess_behavioral_universe(
         reason = (
             "top4_positive_momentum_low_turnover_low_volatility"
             if is_selected else
+            "outside_selectable_universe" if (allowed is not None and symbol not in allowed) else
             "eligibility_gate_failed" if not eligible else "outside_top4_cross_section"
         )
         assessments[symbol] = AShareBehavioralAssessment(

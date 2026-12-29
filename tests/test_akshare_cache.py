@@ -147,3 +147,102 @@ def test_required_through_refreshes_even_historical_cache_hit(monkeypatch):
     new = ak.get_history_data("600001", "2y", as_of_date="2026-10-31", required_through="2026-10-30")
     assert str(new.index[-1].date()) == "2026-10-30" and len(fetched) == 1
 
+
+
+def test_eastmoney_daily_circuit_breaker_skips_requests_after_three_failures(monkeypatch):
+    import utils.akshare_data as ak
+
+    ak._reset_eastmoney_circuit()
+    get_calls = []
+
+    def _fail_get(*args, **kwargs):
+        get_calls.append(args[0])
+        raise RuntimeError("502 Server Error")
+
+    monkeypatch.setattr("requests.get", _fail_get)
+
+    for sym in ("600001", "600002", "600003"):
+        df = ak._fetch_eastmoney_daily(sym, "1y")
+        assert df.empty
+    # Each failure tries https + http = 2 requests; 3 failures = 6 calls total.
+    assert len(get_calls) == 6
+
+    # 4th call while circuit is open skips requests.get.
+    assert ak._fetch_eastmoney_daily("600004", "1y").empty
+    assert len(get_calls) == 6
+
+    # Resetting circuit restores requests and a successful response clears consecutive failure count.
+    ak._reset_eastmoney_circuit()
+
+    class _OkResp:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"data": {"klines": ["2026-12-28,10.0,10.5,10.6,9.9,1000"]}}
+
+    ok_calls = []
+    monkeypatch.setattr("requests.get", lambda *a, **kw: ok_calls.append(a[0]) or _OkResp())
+    ok_df = ak._fetch_eastmoney_daily("600005", "1y")
+    assert not ok_df.empty
+    assert len(ok_calls) == 1
+    assert ak._EASTMONEY_CONSECUTIVE_FAILS == 0
+    ak._reset_eastmoney_circuit()
+
+
+def test_a_share_prefers_tencent_newfqkline_and_circuit_breaks_to_eastmoney(monkeypatch):
+    import utils.akshare_data as ak
+
+    ak._reset_tencent_circuit()
+    ak._reset_eastmoney_circuit()
+
+    em_df = pd.DataFrame(
+        {"Open": [10.0], "High": [10.5], "Low": [9.8], "Close": [10.2], "Volume": [1000.0]},
+        index=pd.to_datetime(["2026-12-28"]),
+    )
+    em_calls = []
+    monkeypatch.setattr(
+        ak,
+        "_fetch_eastmoney_daily",
+        lambda sym, period, adjust="qfq": em_calls.append(sym) or em_df.copy(),
+    )
+
+    class _TxOkResp:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {
+                "code": 0,
+                "data": {
+                    "sh600036": {
+                        "qfqday": [["2026-12-28", "43.0", "44.1", "44.5", "42.9", "100000"]],
+                    }
+                },
+            }
+
+    tx_urls = []
+    monkeypatch.setattr("requests.get", lambda url, *a, **kw: tx_urls.append(url) or _TxOkResp())
+    primary = ak._fetch_a_share("600036", "1y")
+    assert not primary.empty
+    assert tx_urls == ["https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get"]
+    assert em_calls == []
+
+    # 3 consecutive Tencent failures open circuit and 4th _fetch_a_share skips requests.get.
+    fail_urls = []
+
+    def _fail_get(url, *a, **kw):
+        fail_urls.append(url)
+        raise RuntimeError("501 Not Implemented")
+
+    monkeypatch.setattr("requests.get", _fail_get)
+    for sym in ("600001", "600002", "600003"):
+        assert ak._fetch_tencent_daily(sym, "1y").empty
+    assert len(fail_urls) == 3
+
+    fallback = ak._fetch_a_share("600004", "1y")
+    assert len(fail_urls) == 3
+    assert em_calls == ["600004"]
+    assert not fallback.empty
+    ak._reset_tencent_circuit()
+    ak._reset_eastmoney_circuit()

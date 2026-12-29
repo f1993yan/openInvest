@@ -17,6 +17,8 @@ from __future__ import annotations
 import logging
 import os
 import sqlite3
+import threading
+import time
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Dict, Optional
 
@@ -279,6 +281,21 @@ def _eastmoney_secid(symbol: str) -> str:
     return f"{market}.{symbol}"
 
 
+_EASTMONEY_CIRCUIT_LOCK = threading.Lock()
+_EASTMONEY_CONSECUTIVE_FAILS = 0
+_EASTMONEY_CIRCUIT_OPEN_UNTIL = 0.0
+_EASTMONEY_CIRCUIT_THRESHOLD = 3
+_EASTMONEY_CIRCUIT_COOLDOWN_SEC = 300.0
+
+
+def _reset_eastmoney_circuit() -> None:
+    """Reset Eastmoney K-line circuit breaker state (for tests)."""
+    global _EASTMONEY_CONSECUTIVE_FAILS, _EASTMONEY_CIRCUIT_OPEN_UNTIL
+    with _EASTMONEY_CIRCUIT_LOCK:
+        _EASTMONEY_CONSECUTIVE_FAILS = 0
+        _EASTMONEY_CIRCUIT_OPEN_UNTIL = 0.0
+
+
 def _fetch_eastmoney_daily(symbol: str, period: str, *, adjust: str = "qfq") -> pd.DataFrame:
     """Fetch daily A-share/index bars from Eastmoney without py_mini_racer.
 
@@ -288,6 +305,10 @@ def _fetch_eastmoney_daily(symbol: str, period: str, *, adjust: str = "qfq") -> 
     API is plain JSON and keeps the selector from losing its whole candidate
     pool when that happens.
     """
+    global _EASTMONEY_CONSECUTIVE_FAILS, _EASTMONEY_CIRCUIT_OPEN_UNTIL
+    with _EASTMONEY_CIRCUIT_LOCK:
+        if time.monotonic() < _EASTMONEY_CIRCUIT_OPEN_UNTIL:
+            return pd.DataFrame()
     try:
         import requests
 
@@ -343,18 +364,52 @@ def _fetch_eastmoney_daily(symbol: str, period: str, *, adjust: str = "qfq") -> 
             return pd.DataFrame()
         df = pd.DataFrame(rows).set_index("Date").sort_index()
         df.index.name = "Date"
+        with _EASTMONEY_CIRCUIT_LOCK:
+            _EASTMONEY_CONSECUTIVE_FAILS = 0
+            _EASTMONEY_CIRCUIT_OPEN_UNTIL = 0.0
         return _apply_period_filter(df, period)
     except Exception as e:
-        log.warning(f"eastmoney A股 {symbol} 拉取失败: {e}")
+        opened = False
+        with _EASTMONEY_CIRCUIT_LOCK:
+            _EASTMONEY_CONSECUTIVE_FAILS += 1
+            fails = _EASTMONEY_CONSECUTIVE_FAILS
+            if fails >= _EASTMONEY_CIRCUIT_THRESHOLD:
+                _EASTMONEY_CIRCUIT_OPEN_UNTIL = time.monotonic() + _EASTMONEY_CIRCUIT_COOLDOWN_SEC
+                opened = True
+        if opened:
+            log.warning(
+                f"eastmoney A股 {symbol} 拉取失败: {e}（已连续失败 {fails} 次，熔断 {_EASTMONEY_CIRCUIT_COOLDOWN_SEC:.0f}s，后续直接走腾讯源）"
+            )
+        else:
+            log.warning(f"eastmoney A股 {symbol} 拉取失败: {e}")
         return pd.DataFrame()
 
 
-def _fetch_tencent_daily(symbol: str, period: str, adjust: str = "qfq") -> pd.DataFrame:
-    """Direct Tencent K-line HTTP fallback — no akshare / py_mini_racer dependency.
+_TENCENT_CIRCUIT_LOCK = threading.Lock()
+_TENCENT_CONSECUTIVE_FAILS = 0
+_TENCENT_CIRCUIT_OPEN_UNTIL = 0.0
+_TENCENT_CIRCUIT_THRESHOLD = 3
+_TENCENT_CIRCUIT_COOLDOWN_SEC = 300.0
 
-    URL: https://web.ifzq.gtimg.cn/appstock/app/fqkline/get
+
+def _reset_tencent_circuit() -> None:
+    """Reset Tencent K-line circuit breaker state (for tests)."""
+    global _TENCENT_CONSECUTIVE_FAILS, _TENCENT_CIRCUIT_OPEN_UNTIL
+    with _TENCENT_CIRCUIT_LOCK:
+        _TENCENT_CONSECUTIVE_FAILS = 0
+        _TENCENT_CIRCUIT_OPEN_UNTIL = 0.0
+
+
+def _fetch_tencent_daily(symbol: str, period: str, adjust: str = "qfq") -> pd.DataFrame:
+    """Direct Tencent K-line HTTP primary source — no akshare / py_mini_racer dependency.
+
+    URL: https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get
     Response is plain JSON with kline entries: [date, open, close, high, low, volume]
     """
+    global _TENCENT_CONSECUTIVE_FAILS, _TENCENT_CIRCUIT_OPEN_UNTIL
+    with _TENCENT_CIRCUIT_LOCK:
+        if time.monotonic() < _TENCENT_CIRCUIT_OPEN_UNTIL:
+            return pd.DataFrame()
     try:
         import requests
 
@@ -368,7 +423,7 @@ def _fetch_tencent_daily(symbol: str, period: str, adjust: str = "qfq") -> pd.Da
             prefix = _a_share_prefix(symbol)  # e.g. "sz002185"
             param = f"{prefix},day,,,{days},qfq"
             fq_mode = True
-        url = "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get"
+        url = "https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get"
         resp = requests.get(
             url,
             params={"param": param},
@@ -408,21 +463,36 @@ def _fetch_tencent_daily(symbol: str, period: str, adjust: str = "qfq") -> pd.Da
             return pd.DataFrame()
         df = pd.DataFrame(rows).set_index("Date").sort_index()
         df.index.name = "Date"
+        with _TENCENT_CIRCUIT_LOCK:
+            _TENCENT_CONSECUTIVE_FAILS = 0
+            _TENCENT_CIRCUIT_OPEN_UNTIL = 0.0
         return _apply_period_filter(df, period)
     except Exception as e:
-        log.warning(f"tencent K线 {symbol} 拉取失败: {e}")
+        opened = False
+        with _TENCENT_CIRCUIT_LOCK:
+            _TENCENT_CONSECUTIVE_FAILS += 1
+            fails = _TENCENT_CONSECUTIVE_FAILS
+            if fails >= _TENCENT_CIRCUIT_THRESHOLD:
+                _TENCENT_CIRCUIT_OPEN_UNTIL = time.monotonic() + _TENCENT_CIRCUIT_COOLDOWN_SEC
+                opened = True
+        if opened:
+            log.warning(
+                f"tencent K线 {symbol} 拉取失败: {e}（已连续失败 {fails} 次，熔断 {_TENCENT_CIRCUIT_COOLDOWN_SEC:.0f}s，后续直接走东财源）"
+            )
+        else:
+            log.warning(f"tencent K线 {symbol} 拉取失败: {e}")
         return pd.DataFrame()
 
 
 def _fetch_a_share(symbol: str, period: str) -> pd.DataFrame:
-    """拉 A 股日线：东财 → 腾讯 → Sina（直连HTTP，不经过 akshare 以避免 py_mini_racer）"""
-    # 1. 东方财富 JSON API
-    df = _fetch_eastmoney_daily(symbol, period, adjust="qfq")
+    """拉 A 股日线：腾讯新接口 → 东财 → Sina（直连HTTP，不经过 akshare 以避免 py_mini_racer）"""
+    # 1. 腾讯 K 线新接口（直连 HTTP，带前复权与熔断，无 py_mini_racer 依赖）
+    df = _fetch_tencent_daily(symbol, period, adjust="qfq")
     if not df.empty:
         return df
 
-    # 2. 腾讯 K 线 API（直连 HTTP，无 py_mini_racer 依赖）
-    df = _fetch_tencent_daily(symbol, period, adjust="qfq")
+    # 2. 东方财富 JSON API（带熔断备用）
+    df = _fetch_eastmoney_daily(symbol, period, adjust="qfq")
     if not df.empty:
         return df
 

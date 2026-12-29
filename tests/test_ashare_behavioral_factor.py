@@ -280,3 +280,42 @@ def test_scheduled_targets_activate_at_session_open(monkeypatch, tmp_path):
     assert after["600000"]["selected"] is True
     assert after["600001"]["selected"] is False
     assert "pending_target_update" not in json.loads(state.read_text(encoding="utf-8"))
+
+
+def test_selectable_symbols_preserves_cross_section_and_selects_in_subset():
+    from core.ashare_behavioral_factor import assess_e30_universe
+
+    histories = {str(600000 + i): _history(i, 0.0001 + i * 0.00025) for i in range(8)}
+
+    full = assess_behavioral_universe(histories)
+    full_top4 = {sym for sym, row in full.items() if row.selected}
+    allowed = sorted(set(histories) - full_top4)
+
+    restricted = assess_behavioral_universe(histories, selectable_symbols=allowed)
+    restricted_selected = {sym for sym, row in restricted.items() if row.selected}
+
+    assert restricted_selected
+    assert restricted_selected.issubset(set(allowed))
+    assert all(not row.low_confidence for row in restricted.values())
+    assert all(restricted[sym].reason == "outside_selectable_universe" for sym in full_top4)
+    # Cross-section score for eligible stocks is unchanged when only selectable_symbols is passed.
+    for sym in allowed:
+        if restricted[sym].eligible:
+            assert restricted[sym].score == full[sym].score
+
+    # E30 respects selectable_symbols the same way.
+    e30_full = assess_e30_universe(histories)
+    e30_top4 = {sym for sym, row in e30_full.items() if row.selected}
+    e30_allowed = sorted(set(histories) - e30_top4)
+    e30_restricted = assess_e30_universe(histories, selectable_symbols=e30_allowed)
+    e30_selected = {sym for sym, row in e30_restricted.items() if row.selected}
+
+    assert e30_selected
+    assert e30_selected.issubset(set(e30_allowed))
+    assert all(e30_restricted[sym].reason == "outside_selectable_universe" for sym in e30_top4)
+
+    # Empty selectable subset returns no selected symbols (no fallback).
+    none_selected = assess_behavioral_universe(histories, selectable_symbols=[])
+    assert all(not row.selected for row in none_selected.values())
+    e30_none_selected = assess_e30_universe(histories, selectable_symbols=[])
+    assert all(not row.selected for row in e30_none_selected.values())

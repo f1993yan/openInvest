@@ -70,7 +70,11 @@ def _run_daily_stock_selection(
         extract_fulltext=False,
         timeout_sec=35,
     )
-    enriched = enrich_news_items(items)
+    already_enriched = bool(items) and any(
+        (it.raw_meta or {}).get("sectors") or (it.raw_meta or {}).get("risk_impacts")
+        for it in items
+    )
+    enriched = list(items) if already_enriched else enrich_news_items(items)
 
     # 从新闻文本中提取股票代码（增强 NLP）
     for item in enriched:
@@ -271,7 +275,7 @@ def _fetch_sector_fund_flows(*, max_sectors: int = 8, max_leaders: int = 5) -> L
     # 最后降级到浏览器爬虫
     try:
         from utils.browser_scraper import fetch_sector_flow_browser
-        return fetch_sector_flow_browser(max_sectors=max_sectors)
+        return fetch_sector_flow_browser(max_sectors=max_sectors, max_leaders=max_leaders)
     except Exception:
         return []
 
@@ -491,14 +495,27 @@ def _northbound_flow_items(stocks: List[Dict[str, Any]]) -> List[RawNewsItem]:
         {"symbol": s["symbol"], "name": s["name"], "market": "A股", "reason": s["reason"]}
         for s in stocks
     ]
+    all_top10 = all(s.get("source") == "eastmoney_top10deal" for s in stocks)
+    title = (
+        f"北向资金今日十大成交活跃 {len(stocks)} 只A股"
+        if all_top10
+        else f"北向资金今日大幅净买入 {len(stocks)} 只A股"
+    )
+    snippet_parts = []
+    for s in stocks[:5]:
+        if s.get("source") == "eastmoney_top10deal":
+            deal = _safe_float(s.get("deal_amt_cny") or s.get("net_buy_cny"))
+            snippet_parts.append(f"{s['name']}({s['symbol']}) 成交{deal/1e8:.1f}亿")
+        else:
+            snippet_parts.append(f"{s['name']}({s['symbol']}) 净买{s['net_buy_cny']/10000:,.0f}万")
     return [
         RawNewsItem(
             src_name="northbound_flow",
-            title=f"北向资金今日大幅净买入 {len(stocks)} 只A股",
+            title=title,
             url="akshare://stock_hsgt_stock_statistics_em",
-            snippet="; ".join(f"{s['name']}({s['symbol']}) 净买{s['net_buy_cny']/10000:,.0f}万" for s in stocks[:5]),
+            snippet="; ".join(snippet_parts),
             raw_meta={
-                "hot_score": max(10_000, sum(s["net_buy_cny"] for s in stocks) / 1000),
+                "hot_score": max(10_000, sum(_safe_float(s.get("net_buy_cny")) for s in stocks) / 1000),
                 "sectors": [{"sector": "北向资金", "leaders": leaders}],
             },
         )

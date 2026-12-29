@@ -3,7 +3,7 @@
 Yahoo 对 A股/港股从国内访问经常 429 / 超时，本模块改走国内源（全部免 auth，
 实测可直连）：
 - Tencent qt.gtimg.cn        : A股/港股/指数 实时（优先）
-- Tencent web.ifzq.gtimg.cn  : A股/港股 日线 OHLCV 历史（优先）
+- Tencent proxy.finance.qq.com : A股/港股 日线 OHLCV 历史（newfqkline 优先）
 - Sina  hq.sinajs.cn         : A股/指数/汇率/VIX/美股/黄金 实时（兜底）
 - Sina  quotes.sina.cn       : A股 + 指数 日线 OHLCV 历史（兜底）
 
@@ -250,11 +250,11 @@ def _rows_to_df(rows: list[Tuple]) -> pd.DataFrame:
 
 
 def _hist_tx_cn(info: dict, bars: int) -> list[Tuple]:
-    """Tencent A股日线：web.ifzq.gtimg.cn fqkline。qfqday=前复权日线。"""
+    """Tencent A股日线：proxy.finance.qq.com newfqkline。qfqday=前复权日线。"""
     import json
     n = min(max(bars, 5), 800)
     url = (
-        "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?"
+        "https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get?"
         f"param={info['tx']},day,,,{n},qfq"
     )
     txt = _http_get(url)
@@ -295,11 +295,11 @@ def _hist_sina_cn(info: dict, bars: int) -> list[Tuple]:
 
 
 def _hist_hk(info: dict, bars: int) -> list[Tuple]:
-    """Tencent 港股日线：web.ifzq.gtimg.cn hkfqkline。qfqday=前复权日线。"""
+    """Tencent 港股日线：proxy.finance.qq.com newfqkline。qfqday=前复权日线。"""
     import json
     n = min(max(bars, 5), 800)
     url = (
-        "https://web.ifzq.gtimg.cn/appstock/app/hkfqkline/get?"
+        "https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get?"
         f"param={info['tx']},day,,,{n},qfq"
     )
     txt = _http_get(url)
