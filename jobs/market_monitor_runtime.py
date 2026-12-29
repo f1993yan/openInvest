@@ -47,6 +47,7 @@ from jobs.market_monitor_quotes import (
 )
 from jobs.market_monitor_snapshot import build_monitor_window_snapshot, write_monitor_window_snapshot, write_report
 from jobs.market_monitor_news import MonitorNewsCache
+from jobs.market_monitor_parallel import WORKERS, PREPARE_TIMEOUT_S, prepare_round
 from jobs.trading_mode import DEFAULT_TRADING_MODE, normalize_trading_mode
 
 _NEWS_CACHE = MonitorNewsCache()
@@ -350,11 +351,57 @@ def _recent_real_trades_by_symbol(
     return recent
 
 
+ROUND_TARGET_S = 240
+
+
+class _RoundTiming:
+    """Non-overlapping wall times. The 240s target is observational only."""
+
+    def __init__(self):
+        self.started = self.mark = time.perf_counter()
+        self.stage = "setup"
+        self.durations = {}
+        self.status = "ok"
+        self.counts = {}
+        self.batch = None
+
+    def enter(self, stage):
+        now = time.perf_counter()
+        self.durations[self.stage] = round(now - self.mark, 3)
+        self.stage, self.mark = stage, now
+
+    def finish(self, stamp):
+        self.enter("end")
+        total = self.mark - self.started
+        if self.batch is not None:
+            self.counts.update(parallel_used=self.batch.used, repairs_saved=self.batch.repairs_saved)
+        if self.status == "ok" and self.counts.get("failed_symbols"):
+            self.status = "partial"
+        record = dict(start=stamp, status=self.status, total_s=round(total, 3),
+                      target_s=ROUND_TARGET_S, under_target=self.status == "ok" and total < ROUND_TARGET_S,
+                      stages_s=self.durations, **self.counts)
+        emit = log.info if total < ROUND_TARGET_S and self.status in ("ok", "disabled") else log.warning
+        emit("monitor_round_timing %s", json.dumps(record, ensure_ascii=False, separators=(",", ":")))
+
+
 def run_monitor_round():
-    """执行一轮监控"""
+    """执行一轮监控，失败及提前返回也记录耗时。"""
+    timing = _RoundTiming()
+    stamp = datetime.now().isoformat(timespec="seconds")
+    try:
+        _run_monitor_round(timing)
+    except (Exception, KeyboardInterrupt, SystemExit):
+        timing.status = "error"
+        raise
+    finally:
+        timing.finish(stamp)
+
+
+def _run_monitor_round(timing):
     from jobs.market_monitor_common import load_crawler_settings
     settings = load_crawler_settings()
     if not settings.get("target_refresh_enabled", True):
+        timing.status = "disabled"
         log.info("标的刷新被设置关闭，跳过本轮监控。")
         return
 
@@ -422,6 +469,7 @@ def run_monitor_round():
     all_stocks = holdings + watchlist
     all_symbols = [s["symbol"] for s in all_stocks]
     entry_exit_state_before_round = load_entry_exit_alert_state()
+    timing.enter("a_factor")
     round_histories: Dict[str, Any] = {}
     try:
         try:
@@ -432,6 +480,7 @@ def run_monitor_round():
     except Exception as e:
         behavioral_factors = {}
         log.warning(f"A股行为因子横截面不可用，委员会将使用兼容降级模型: {e}")
+    timing.enter("hk_factor")
     try:
         hk_spatio_factors = build_hk_spatio_factor_context(all_stocks)
         log.info(f"港股时空动量横截面已更新: {len(hk_spatio_factors)} 只")
@@ -439,10 +488,12 @@ def run_monitor_round():
         hk_spatio_factors = {}
         log.warning(f"港股时空动量横截面不可用，港股委员会将暂停交易: {e}")
 
+    timing.enter("quotes")
     # 1. 拉取行情
     log.info(f"拉取 {len(all_symbols)} 只标的最新行情...")
     prices = fetch_sina_prices(all_symbols)
     log.info(f"获取到 {len(prices)} 只标的价格")
+    timing.enter("account_plan")
     from services.ashare_allocation import (
         ROUTE_B_MEMBERSHIP_POLICY,
         active_model_key,
@@ -484,6 +535,7 @@ def run_monitor_round():
                     "verdict": "WAIT", "units": 0, "alloc_cny": 0, "reason": "portfolio_plan_unavailable"}
         # Release existing positions before using their actual cash for entries.
         all_stocks = sorted(all_stocks, key=lambda s: s["symbol"] not in exits)
+    timing.enter("price_sentinel")
     price_sentinel: Dict[str, Dict[str, Any]] = {}
     try:
         from jobs.market_price_sentinel import IntradayPriceSentinel
@@ -499,9 +551,21 @@ def run_monitor_round():
     except Exception as e:
         log.warning(f"盘中价格哨兵不可用，本轮继续常规委员会: {e}")
 
-    # 2. 逐只跑委员会
+    timing.enter("parallel_prepare")
+    batch = prepare_round(all_stocks, behavioral_factors, round_histories,
+                          primary_model if use_portfolio else None)
+    timing.batch = batch
+    timing.counts.update(symbols=len(all_stocks), workers=WORKERS if batch else 0,
+                         parallel_ready=len(batch.ready) if batch else 0,
+                         parallel_used=0, repairs_saved=0)
+
+    # 2. 逐只跑委员会。先核对最新报价，保持清仓优先和原有账户顺序。
+    timing.enter("ordered_symbols")
     results = []
+    sleep_seconds = 0.0
     for stock in all_stocks:
+        symbol_start = time.perf_counter()
+        used_before = batch.used if batch else 0
         sym = stock["symbol"]
         _refresh_stale_prices(prices, [sym])
         price_info = prices.get(sym)
@@ -551,7 +615,9 @@ def run_monitor_round():
             if ledger is not None
             else f"monitor:{sym}:{round_dt.isoformat(timespec='microseconds')}"
         )
+        committee_start = time.perf_counter()
         result = call_committee(
+            round_analysis=batch,
             symbol=sym,
             name=stock["name"],
             market=stock.get("market", "a"),
@@ -584,6 +650,7 @@ def run_monitor_round():
                 sym, account="committee", price_info=price_info, ledger=ledger, model_key=primary_model)
                 if use_portfolio and is_ashare(stock) else None),
         )
+        committee_end = time.perf_counter()
         if isinstance(result, dict):
             result["price_sentinel"] = sentinel_status
         if result and result.get("success"):
@@ -683,9 +750,17 @@ def run_monitor_round():
         else:
             log.warning(f"  {sym} {stock['name']}: 分析失败 - {result.get('error', 'unknown')}")
 
+        pause_start = time.perf_counter()
+        log.info("monitor_symbol_timing symbol=%s parallel=%d inputs_s=%.3f committee_s=%.3f guards_s=%.3f",
+                 sym, int(bool(batch and batch.used > used_before)), committee_start - symbol_start,
+                 committee_end - committee_start, pause_start - committee_end)
         # 避免过快连续请求
         time.sleep(1)
+        sleep_seconds += time.perf_counter() - pause_start
 
+    timing.counts.update(ordered_sleep_s=round(sleep_seconds, 3),
+                         failed_symbols=sum(not (r or {}).get("success") for r in results))
+    timing.enter("final_recheck")
     # Early symbols may have aged while later symbols were analysed.
     try:
         latest_config = load_config()
@@ -722,6 +797,7 @@ def run_monitor_round():
     use_portfolio = latest_use_portfolio
     primary_model = latest_primary_model
 
+    timing.enter("alert_selection")
     # 3. 组合级提醒优化：现金预算 + 交易约束 + LLM/点位质量
     cash_refresh_failed = False
     if ledger is not None:
@@ -800,6 +876,7 @@ def run_monitor_round():
         stocks=all_stocks,
     )
 
+    timing.enter("publish")
     window_snapshot = build_monitor_window_snapshot(
         round_time=round_time,
         results=results,
@@ -842,6 +919,7 @@ def run_monitor_round():
         except Exception as e:
             log.warning(f"双账户收盘/PnL快照失败: {e}")
 
+    timing.enter("p7")
     # 4.5 隔离 P7 4周影子运行与自动复核对比（绝不改动实盘账户）
     try:
         from services.shadow_p7_tracker import invalidate_shadow_tracker_if_model_changed
@@ -917,6 +995,7 @@ def run_monitor_round():
             log.warning("影子P7对照轮次跳过: %s: %s", type(exc).__name__, exc)
 
     # 5. 通知
+    timing.enter("notify")
     if actionable and action_email_enabled:
         try:
             send_action_required_email(
@@ -1034,6 +1113,8 @@ def run_monitor_round():
 def main():
     """主入口：循环执行监控"""
     log.info("=== OpenInvest 盘中监控启动 ===")
+    log.info("路线B同轮因子复用 workers=%d prepare_timeout_s=%d target_s=%d timing=monitor_round_timing",
+             WORKERS, PREPARE_TIMEOUT_S, ROUND_TARGET_S)
     from core.transaction_cost_portfolio import ROUTE_B_MODEL_KEY
     from services.ashare_allocation import (
         MEMBERSHIP_POLICY,

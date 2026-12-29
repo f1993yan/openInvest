@@ -514,6 +514,10 @@ def _resolve_market_data(symbol: str, market: str) -> str:
     # 宏观
     macro_data = get_macro_data()
 
+    return _market_report(macro_data, tech_report, regime_brief)
+
+
+def _market_report(macro_data, tech_report, regime_brief):
     return f"{macro_data}\n\n--- 技术分析 ---\n{tech_report}\n\n--- REGIME ---\n{regime_brief}"
 
 
@@ -743,7 +747,7 @@ async def run_committee_get(
     return await run_committee_api(req)
 
 
-def run_committee_direct(req: CommitteeRequest) -> CommitteeResponse:
+def run_committee_direct(req: CommitteeRequest, *, prepared=None) -> CommitteeResponse:
     """无 HTTP 调用的委员会分析入口——供 market_monitor / weekend_news 直接 Python 调用。
 
     逻辑与 POST /api/committee 完全相同（同一份代码），
@@ -780,19 +784,31 @@ def run_committee_direct(req: CommitteeRequest) -> CommitteeResponse:
 
         # 2. 拉市场数据
         log.info(f"拉取 {req.symbol} 市场数据...")
-        market_data = _resolve_market_data(req.symbol, req.market)
-
-        # 3. 拉 regime brief（从 market_data 提取或重算）
-        from utils.akshare_data import get_history_data
+        from utils.akshare_data import get_history_data, get_macro_data
         from utils.market_metrics import compute_metrics
         from core.regime import format_regime_brief
-        df_2y = get_history_data(req.symbol, "2y")
-        metrics = compute_metrics(df_2y) if not df_2y.empty else {}
-        regime_brief = format_regime_brief(metrics, symbol=req.symbol)
+
+        # Only the local monitor passes a validated, same-round result. This is
+        # deliberately not a CommitteeRequest field or a client-selectable flag.
+        market_key = (req.market or "a").lower()
+        if not (use_portfolio and algorithm_only and market_key == "a" and
+                prepared is not None and prepared.symbol == req.symbol):
+            prepared = None
+        if prepared is None:
+            market_data = _resolve_market_data(req.symbol, req.market)
+            df_2y = get_history_data(req.symbol, "2y")
+            metrics = compute_metrics(df_2y) if not df_2y.empty else {}
+            regime_brief = format_regime_brief(metrics, symbol=req.symbol)
+        else:
+            metrics, regime_brief = prepared.metrics, prepared.regime_brief
+            market_data = _market_report(get_macro_data(), prepared.tech_report, regime_brief)
         behavioral_assessment = None
         hk_spatio_assessment = None
-        market_key = (req.market or "a").lower()
-        if market_key == "a":
+        if prepared is not None:
+            from core.ashare_behavioral_factor import AShareBehavioralAssessment
+            behavioral_assessment = AShareBehavioralAssessment.from_mapping(req.behavioral_factor)
+            market_data += behavioral_assessment.audit_text()
+        elif market_key == "a":
             behavioral_assessment = _resolve_a_share_behavioral_assessment(
                 req.symbol,
                 name=req.name,
@@ -811,7 +827,8 @@ def run_committee_direct(req: CommitteeRequest) -> CommitteeResponse:
             )
             market_data += hk_spatio_assessment.audit_text()
         from core.buy_signal_miner import mine_historical_buy_signals
-        buy_signal_backtest = mine_historical_buy_signals(req.symbol, df_2y)
+        buy_signal_backtest = (prepared.buy_signals if prepared is not None
+                               else mine_historical_buy_signals(req.symbol, df_2y))
 
         from core.fundamental_model import assess_fundamentals
         from utils.fundamental_data import get_fundamental_snapshot
@@ -847,7 +864,6 @@ def run_committee_direct(req: CommitteeRequest) -> CommitteeResponse:
         market_data += f"\n\n--- FUNDAMENTAL MODEL ---\n{fundamental_brief}"
 
         # 4. 获取宏观视图（含新闻）
-        from utils.akshare_data import get_macro_data
         macro_data = get_macro_data()
         if req.news_brief:
             macro_data += f"\n\n## 当前新闻\n{req.news_brief}"
@@ -868,30 +884,10 @@ def run_committee_direct(req: CommitteeRequest) -> CommitteeResponse:
             "symbol": req.symbol,
             "display_name": req.name or req.symbol,
         }
-        regime_probability = None
-        conditional_return_stats = None
-        try:
-            from core.regime_probability import (
-                build_probability_table_from_ohlc,
-                get_conditional_return_stats,
-                get_regime_probability,
-            )
-
-            regime_label = ""
-            for line in regime_brief.splitlines():
-                if line.startswith("REGIME:"):
-                    regime_label = line.split(":", 1)[1].strip()
-                    break
-            if regime_label:
-                prob_table = build_probability_table_from_ohlc([req.symbol])
-                regime_probability = get_regime_probability(
-                    req.symbol.upper(), regime_label, table=prob_table,
-                )
-                conditional_return_stats = get_conditional_return_stats(
-                    req.symbol.upper(), regime_label,
-                )
-        except Exception as e:  # noqa: BLE001
-            log.warning(f"regime 概率表不可用，执行优化退化为指标模型: {type(e).__name__}: {e}")
+        from backend.symbol_analysis import regime_statistics
+        regime_probability, conditional_return_stats = (
+            prepared.regime_stats if prepared is not None else regime_statistics(req.symbol, regime_brief)
+        )
 
         # 嵌套评估函数，供真实账户和影子账户重用
         def _evaluate_portfolio(

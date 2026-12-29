@@ -32,7 +32,8 @@ def call_committee(symbol: str, name: str, market: str,
                    hk_spatio_factor: Optional[Dict[str, Any]] = None,
                    portfolio_decision: Optional[Dict[str, Any]] = None,
                    shadow_portfolio_decision: Optional[Dict[str, Any]] = None,
-                   price_info: Optional[Dict[str, Any]] = None) -> Optional[Dict]:
+                   price_info: Optional[Dict[str, Any]] = None,
+                   round_analysis=None) -> Optional[Dict]:
     """调用委员会分析（直接 Python 调用，不需要后端端口）"""
     from backend.server import run_committee_direct, CommitteeRequest, Holding as BackendHolding
     available_cash = max(float(cash or 0), 0.0)
@@ -83,7 +84,9 @@ def call_committee(symbol: str, name: str, market: str,
         shadow_t2_pending_cash=shadow_t2_pending,
     )
     try:
-        response = run_committee_direct(req)
+        prepared = round_analysis.take(req) if round_analysis is not None else None
+        response = (run_committee_direct(req, prepared=prepared) if prepared is not None
+                    else run_committee_direct(req))
         return response.model_dump()
     except Exception as e:
         log.error(f"委员会 {symbol} 失败: {e}")
